@@ -35,6 +35,10 @@ set(BUILD_TARGET       "android" CACHE STRING "")
 # ggml.c expects these string macros to be defined at compile time.
 set(GGML_VERSION      "1.1.1" CACHE STRING "")
 set(GGML_BUILD_COMMIT "171527522610996f5f0acf12334e185156ca8f44" CACHE STRING "")
+# ggml 1.1.1: ggml-version.h.in also carries the numeric parts (ggml.c static_asserts MAJOR == 1).
+set(GGML_VERSION_MAJOR 1)
+set(GGML_VERSION_MINOR 1)
+set(GGML_VERSION_PATCH 1)
 
 # ---------------------------------------------------------
 # embedded license text for --license in common/arg.cpp
@@ -336,8 +340,6 @@ target_compile_definitions(
     # adds _GNU_SOURCE for Linux AND Android; mirror that here since we build ggml in our own target.
     _GNU_SOURCE
     GGML_VERSION="${GGML_VERSION}"
-    # v1.1.0 (ggml 1.1.1): ggml.c static_asserts GGML_VERSION_MAJOR == 1.
-    GGML_VERSION_MAJOR=1
     GGML_COMMIT="${GGML_BUILD_COMMIT}"
     # b10621/v0.3.0: src/llama.cpp (llama_version()) now needs LLAMA_VERSION at compile
     # time. Upstream's src/CMakeLists.txt passes it as a target compile definition; mirror
