@@ -336,6 +336,8 @@ target_compile_definitions(
     # adds _GNU_SOURCE for Linux AND Android; mirror that here since we build ggml in our own target.
     _GNU_SOURCE
     GGML_VERSION="${GGML_VERSION}"
+    # v1.1.0 (ggml 1.1.1): ggml.c static_asserts GGML_VERSION_MAJOR == 1.
+    GGML_VERSION_MAJOR=1
     GGML_COMMIT="${GGML_BUILD_COMMIT}"
     # b10621/v0.3.0: src/llama.cpp (llama_version()) now needs LLAMA_VERSION at compile
     # time. Upstream's src/CMakeLists.txt passes it as a target compile definition; mirror
