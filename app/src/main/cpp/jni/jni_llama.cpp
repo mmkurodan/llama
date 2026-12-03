@@ -4719,7 +4719,8 @@ static jstring generate_openai_chat_completion_locked(
 
         if (!tool_choice_json.is_null()) {
             if (tool_choice_json.is_string()) {
-                tool_choice = common_chat_tool_choice_parse_oaicompat(tool_choice_json.get<std::string>());
+                // v1.1.0: takes the JSON value (+ tools for named/allowed_tools choices).
+                tool_choice = common_chat_tool_choice_parse_oaicompat(common_json::parse(tool_choice_json.dump()), tools);
             } else if (tool_choice_json.is_object()) {
                 if (tool_choice_json.value("type", std::string()) != "function") {
                     throw std::runtime_error("unsupported tool_choice object type");
