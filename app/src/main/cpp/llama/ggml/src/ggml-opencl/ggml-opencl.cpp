@@ -1809,19 +1809,13 @@ static void ggml_cl_kload_classify(ggml_backend_opencl_context * ctx, const std:
         {"sub", GGML_OP_SUB}, {"sum_rows", GGML_OP_SUM_ROWS}, {"cumsum", GGML_OP_CUMSUM},
         {"repeat", GGML_OP_REPEAT}, {"pad", GGML_OP_PAD}, {"upscale", GGML_OP_UPSCALE},
         {"concat", GGML_OP_CONCAT}, {"timestep_embedding", GGML_OP_TIMESTEP_EMBEDDING},
-        {"set_rows", GGML_OP_SET_ROWS}, {"conv2d", GGML_OP_CONV_2D}, {"conv2_dw", GGML_OP_CONV_2D_DW},
+        {"conv2d", GGML_OP_CONV_2D}, {"conv2_dw", GGML_OP_CONV_2D_DW},
         {"ssm_conv", GGML_OP_SSM_CONV}, {"ssm_scan", GGML_OP_SSM_SCAN},
         {"gated_delta_net", GGML_OP_GATED_DELTA_NET},
         {"kernel_flash_attn_f32_f16_bin", GGML_OP_FLASH_ATTN_EXT},
     };
     for (const auto & o : kOps) {
         if (tag == o.tag) { ctx->kload_op_disabled[o.op] = true; return; }
-    }
-    if (tag == "cpy") {
-        ctx->kload_op_disabled[GGML_OP_CPY]  = true;
-        ctx->kload_op_disabled[GGML_OP_DUP]  = true;
-        ctx->kload_op_disabled[GGML_OP_CONT] = true;
-        return;
     }
     if (tag == "dsv4_hc") {
         ctx->kload_op_disabled[GGML_OP_DSV4_HC_PRE]  = true;
@@ -1853,7 +1847,10 @@ static void ggml_cl_kload_classify(ggml_backend_opencl_context * ctx, const std:
     // "adreno xmem sdpa" is only used by flash attention.
     if (starts("adreno xmem sdpa")) { ctx->kload_op_disabled[GGML_OP_FLASH_ATTN_EXT] = true; return; }
 
-    ctx->kload_core_failed = true;   // cvt, transpose, quant_a_q8_1, repack, unknown ...
+    // cvt, transpose, quant_a_q8_1, repack, unknown ... and set_rows/cpy: those write into
+    // pre-allocated KV-cache/state buffers on this device, and ggml_backend_sched aborts
+    // ("pre-allocated tensor ... cannot run the operation") if such an op is rejected.
+    ctx->kload_core_failed = true;
 }
 
 // Close the current tag (recording a failure if one happened since it opened)
@@ -18142,6 +18139,15 @@ static ggml_backend_buffer_t ggml_backend_opencl_buffer_type_alloc_buffer(ggml_b
         backend_ctx->program_cache_initialized = true;
     }
     load_cl_kernels(backend_ctx);
+
+    // [llama-app] core kernels missing: refuse device buffers. Otherwise KV cache/state
+    // tensors still land here, ops writing them are rejected, and the scheduler aborts.
+    // A failed allocation makes model/context creation fail cleanly instead.
+    if (backend_ctx->kload_core_failed) {
+        GGML_LOG_ERROR("ggml_opencl: [soft-load] core kernels missing; refusing a %.2f MiB device buffer "
+                       "(GPU unusable with this driver)\n", size / 1024.0 / 1024.0);
+        return nullptr;
+    }
 
     // clCreateBuffer returns -61 for size 0
     size = std::max(size, (size_t)1);

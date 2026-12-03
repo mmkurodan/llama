@@ -1348,8 +1348,9 @@ public class ModelManager {
      * model on GPU-capable hardware is otherwise unexplained.
      */
     private void reportGpuKernelWarningIfAny(ConfigurationManager.Configuration config) {
-        if (gpuKernelWarningReported
-                || config.backendType == ConfigurationManager.Configuration.BACKEND_CPU) {
+        // Not skipped for CPU: after a GPU->CPU auto-fallback config.backendType is already CPU,
+        // and the warning is only ever set when the OpenCL plugin was loaded.
+        if (gpuKernelWarningReported) {
             return;
         }
         String warning;
@@ -1364,7 +1365,12 @@ public class ModelManager {
         gpuKernelWarningReported = true;
         Log.w(TAG, "GPU kernel soft-load: " + warning);
         DiagnosticsLogger.logEvent(context, "gpu-kernel", warning.trim());
-        if (listener != null) {
+        if (listener != null && warning.contains("core kernels missing")) {
+            listener.onError("This device's GPU driver could not compile the GPU kernels that every model"
+                    + " needs, so the GPU cannot be used with this app version."
+                    + "／この端末のGPUドライバで、全モデルに必要なGPUカーネルをコンパイルできなかったため、"
+                    + "このバージョンではGPUを使用できません。");
+        } else if (listener != null) {
             listener.onError("Some GPU kernels could not be compiled by this device's GPU driver;"
                     + " those operations run on CPU and the rest stays on GPU."
                     + "／この端末のGPUドライバで一部のGPUカーネルをコンパイルできなかったため、"
