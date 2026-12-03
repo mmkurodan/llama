@@ -1127,11 +1127,16 @@ public class OllamaApiServer {
         // app. CallerRunsPolicy applies natural backpressure — under extreme load the acceptor runs
         // the handler inline instead of queueing without limit.
         int maxHandlerThreads = Math.max(32, Runtime.getRuntime().availableProcessors() * 8);
+        // +1: the accept loop itself runs on this pool. When every handler thread is busy the
+        // connection is refused with 503 (see rejectSaturated) instead of being run on the
+        // acceptor: with CallerRunsPolicy one silent connection (a browser preconnect, a LAN
+        // scanner, a client that vanished without FIN) could block the acceptor and leave the
+        // whole server deaf.
         executorService = new ThreadPoolExecutor(
-                0, maxHandlerThreads,
+                0, maxHandlerThreads + 1,
                 60L, TimeUnit.SECONDS,
                 new SynchronousQueue<>(),
-                new ThreadPoolExecutor.CallerRunsPolicy());
+                new ThreadPoolExecutor.AbortPolicy());
         executorService.submit(() -> {
             try {
                 // Bind to 0.0.0.0 to accept external connections
@@ -1146,8 +1151,21 @@ public class OllamaApiServer {
                 while (running.get()) {
                     try {
                         Socket clientSocket = serverSocket.accept();
+                        // Bound how long a handler waits for the request line/headers/body. Without
+                        // it, every connection that never sends a request pinned a handler thread
+                        // forever; after ~64 of them the server stopped answering (reproduced).
+                        // Only request parsing reads the socket, so streaming replies are unaffected.
+                        try {
+                            clientSocket.setSoTimeout(CLIENT_READ_TIMEOUT_MS);
+                        } catch (IOException e) {
+                            Log.w(TAG, "setSoTimeout failed", e);
+                        }
                         activeConnections.add(clientSocket);
-                        executorService.submit(() -> handleClient(clientSocket));
+                        try {
+                            executorService.execute(() -> handleClient(clientSocket));
+                        } catch (java.util.concurrent.RejectedExecutionException rejected) {
+                            rejectSaturated(clientSocket);
+                        }
                     } catch (IOException e) {
                         if (running.get()) {
                             Log.e(TAG, "Error accepting connection", e);
@@ -1163,6 +1181,40 @@ public class OllamaApiServer {
         });
     }
     
+    /** Read timeout for request line, headers and body (inactivity, per read). */
+    private static final int CLIENT_READ_TIMEOUT_MS = 30_000;
+    private final java.util.concurrent.atomic.AtomicLong lastSaturationLogMs =
+            new java.util.concurrent.atomic.AtomicLong(0);
+
+    /** All handler threads busy: answer 503 and close on the acceptor, without reading anything. */
+    private void rejectSaturated(Socket clientSocket) {
+        activeConnections.remove(clientSocket);
+        try {
+            clientSocket.setSoTimeout(1000);
+            String body = "{\"error\":\"server busy: too many open connections\"}";
+            String response = "HTTP/1.1 503 Service Unavailable\r\n"
+                    + "Content-Type: application/json\r\n"
+                    + "Connection: close\r\n"
+                    + "Retry-After: 5\r\n"
+                    + "Content-Length: " + body.length() + "\r\n\r\n" + body;
+            clientSocket.getOutputStream().write(response.getBytes(StandardCharsets.UTF_8));
+            clientSocket.getOutputStream().flush();
+        } catch (IOException ignored) {
+        } finally {
+            try {
+                clientSocket.close();
+            } catch (IOException ignored) {
+            }
+        }
+        long now = System.currentTimeMillis();
+        long last = lastSaturationLogMs.get();
+        if (now - last > 60_000 && lastSaturationLogMs.compareAndSet(last, now)) {
+            Log.w(TAG, "API handler pool saturated; refusing connections with 503");
+            DiagnosticsLogger.logEvent(context, "api-saturated",
+                    "all handler threads busy; open connections=" + activeConnections.size());
+        }
+    }
+
     public void stop() {
         running.set(false);
         
@@ -1395,8 +1447,6 @@ public class OllamaApiServer {
                     handleSlots(outputStream, queryParams);
                 } else if ("/api/diagnostics".equals(path)) {
                     handleDiagnostics(outputStream, queryParams);
-                } else if ("/api/debug/opencl-force-fail".equals(path)) {
-                    handleOpenclForceFail(outputStream, queryParams, clientSocket);
                 } else if ("/api/download/check".equals(path)) {
                     handleDownloadCheck(outputStream, queryParams);
                 } else if ("/api/download/status".equals(path)) {
@@ -1539,52 +1589,6 @@ public class OllamaApiServer {
      * </ul>
      * {@code tail=<bytes>} overrides how many trailing bytes to return (hard-capped at 4MB).
      */
-    /**
-     * Test hook (loopback only): GET /api/debug/opencl-force-fail?blocks=tag1,tag2[&restart=1]
-     * stores OpenCL kernel block tags that must fail to build, to exercise the soft kernel loading
-     * on devices whose GPU compiler accepts every kernel. blocks= (empty) clears it. Kernels are
-     * built once per process, so restart=1 kills the process after replying and arms the
-     * watchdog alarm to bring the service back.
-     */
-    private void handleOpenclForceFail(OutputStream outputStream, Map<String, String> queryParams,
-                                       Socket clientSocket) throws IOException {
-        if (clientSocket == null || clientSocket.getInetAddress() == null
-                || !clientSocket.getInetAddress().isLoopbackAddress()) {
-            sendErrorResponse(outputStream, 403, "loopback only");
-            return;
-        }
-        String previous = ModelManager.readOpenclForceFail(context);
-        if (queryParams.containsKey("blocks")) {
-            String blocks = queryParams.get("blocks");
-            ModelManager.writeOpenclForceFail(context, blocks != null ? blocks.trim() : "");
-        }
-        String current = ModelManager.readOpenclForceFail(context);
-        boolean restart = "1".equals(queryParams.get("restart")) || "true".equals(queryParams.get("restart"));
-        try {
-            JSONObject json = new JSONObject();
-            json.put("previous", previous);
-            json.put("blocks", current);
-            json.put("restart", restart);
-            json.put("note", "takes effect at the first GPU load of a new process");
-            sendJsonResponse(outputStream, 200, json.toString());
-        } catch (JSONException e) {
-            sendErrorResponse(outputStream, 500, e.getMessage());
-            return;
-        }
-        outputStream.flush();
-        if (restart) {
-            DiagnosticsLogger.logRecoveryEvent(context, "debug-restart",
-                    "opencl-force-fail restart blocks=" + current);
-            RecoveryScheduler.schedule(context, 5_000L);
-            DiagnosticsLogger.clearGenerationInProgress(context);
-            DiagnosticsLogger.markIntentionalSelfKill(context, android.os.Process.myPid(), "debug-restart");
-            new Thread(() -> {
-                try { Thread.sleep(500); } catch (InterruptedException ignored) { }
-                android.os.Process.killProcess(android.os.Process.myPid());
-            }, "debug-restart").start();
-        }
-    }
-
     private void handleDiagnostics(OutputStream outputStream, Map<String, String> queryParams) throws IOException {
         String which = queryParams.containsKey("file") ? queryParams.get("file") : "process";
         File file;

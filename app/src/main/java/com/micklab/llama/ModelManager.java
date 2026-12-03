@@ -1290,10 +1290,6 @@ public class ModelManager {
 
         // Compute backend を JNI へ通知 (ADSP_LIBRARY_PATH 設定含む)
         String nativeLibDir = context.getApplicationInfo().nativeLibraryDir;
-        try {
-            llama.setOpenclForceFail(readOpenclForceFail(context));   // test hook, normally ""
-        } catch (Throwable ignored) {   // older native library without the method
-        }
         llama.setBackendConfig(config.backendType, config.npuEnabled, nativeLibDir);
 
         // MTP (multi-token prediction) speculative decoding — per-model config, applied at init.
@@ -1340,35 +1336,6 @@ public class ModelManager {
         }
     }
 
-    private static final String OPENCL_FORCE_FAIL_FILE = "opencl_force_fail.txt";
-
-    /** Test hook: OpenCL kernel block tags to fail on purpose (see /api/debug/opencl-force-fail). */
-    static String readOpenclForceFail(Context ctx) {
-        File f = new File(ctx.getFilesDir(), OPENCL_FORCE_FAIL_FILE);
-        if (!f.exists()) {
-            return "";
-        }
-        try {
-            byte[] b = java.nio.file.Files.readAllBytes(f.toPath());
-            return new String(b, java.nio.charset.StandardCharsets.UTF_8).trim();
-        } catch (IOException e) {
-            return "";
-        }
-    }
-
-    static void writeOpenclForceFail(Context ctx, String blocks) {
-        File f = new File(ctx.getFilesDir(), OPENCL_FORCE_FAIL_FILE);
-        if (blocks == null || blocks.isEmpty()) {
-            //noinspection ResultOfMethodCallIgnored
-            f.delete();
-            return;
-        }
-        try {
-            java.nio.file.Files.write(f.toPath(), blocks.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        } catch (IOException e) {
-            Log.w(TAG, "writeOpenclForceFail failed", e);
-        }
-    }
 
     /**
      * The OpenCL backend no longer exits when the device's GPU compiler rejects a kernel; it keeps
