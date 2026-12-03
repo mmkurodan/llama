@@ -1749,7 +1749,8 @@ public class OllamaApiServer {
 
         String chatTemplate = "";
         if (modelManager.isModelLoaded() && modelName.equals(modelManager.getCurrentConfigName())) {
-            chatTemplate = modelManager.getLlama().getChatTemplate();
+            // cached at load: the native getter waits for g_mutex for a whole generation
+            chatTemplate = modelManager.getCachedChatTemplate();
         }
         if ((chatTemplate == null || chatTemplate.isEmpty()) && config.customChatTemplate != null) {
             chatTemplate = config.customChatTemplate;
@@ -2184,7 +2185,8 @@ public class OllamaApiServer {
 
             String chatTemplate = "";
             if (modelManager.isModelLoaded() && modelName.equals(modelManager.getCurrentConfigName())) {
-                chatTemplate = modelManager.getLlama().getChatTemplate();
+                // cached at load: the native getter waits for g_mutex for a whole generation
+                chatTemplate = modelManager.getCachedChatTemplate();
             }
             if ((chatTemplate == null || chatTemplate.isEmpty()) && config.customChatTemplate != null) {
                 chatTemplate = config.customChatTemplate;

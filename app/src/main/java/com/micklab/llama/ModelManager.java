@@ -1129,6 +1129,7 @@ public class ModelManager {
 
                 currentModelPath = modelPath;
                 updateHarmonyOutputMode(modelPath);
+                cacheChatTemplate();
                 currentConfiguredMmprojPath = mmprojPath;
                 currentSupportsVision = llama.supportsVision();
                 currentSupportsAudio = llama.supportsAudio();
@@ -1310,6 +1311,29 @@ public class ModelManager {
     }
 
     private boolean gpuKernelWarningReported = false;
+
+    /**
+     * GGUF chat template of the loaded model, read once right after init. /props and /api/show
+     * use this instead of LlamaNative.getChatTemplate(), which takes the native g_mutex and so
+     * blocked for the whole of a generation or model load. The WebUI polls /props with an 8 s
+     * timeout, so a long generation showed "Server unavailable — Connection timed out".
+     * null = not cached (no model loaded).
+     */
+    private volatile String cachedChatTemplate = null;
+
+    public String getCachedChatTemplate() {
+        return cachedChatTemplate;
+    }
+
+    private void cacheChatTemplate() {
+        try {
+            String template = llama.getChatTemplate();
+            cachedChatTemplate = template != null ? template : "";
+        } catch (Throwable t) {
+            Log.w(TAG, "Could not cache chat template", t);
+            cachedChatTemplate = "";
+        }
+    }
     /** Set when the OpenCL backend reported missing core kernels: GPU cannot work in this process. */
     private volatile boolean gpuUnusableInProcess = false;
 
@@ -1968,6 +1992,7 @@ public class ModelManager {
     }
 
     private void clearLoadedModelState() {
+        cachedChatTemplate = null;
         currentModelPath = null;
         llama.setHarmonyOutput(false);
         currentConfiguredMmprojPath = null;
