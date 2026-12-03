@@ -1395,6 +1395,8 @@ public class OllamaApiServer {
                     handleSlots(outputStream, queryParams);
                 } else if ("/api/diagnostics".equals(path)) {
                     handleDiagnostics(outputStream, queryParams);
+                } else if ("/api/debug/opencl-force-fail".equals(path)) {
+                    handleOpenclForceFail(outputStream, queryParams, clientSocket);
                 } else if ("/api/download/check".equals(path)) {
                     handleDownloadCheck(outputStream, queryParams);
                 } else if ("/api/download/status".equals(path)) {
@@ -1537,6 +1539,52 @@ public class OllamaApiServer {
      * </ul>
      * {@code tail=<bytes>} overrides how many trailing bytes to return (hard-capped at 4MB).
      */
+    /**
+     * Test hook (loopback only): GET /api/debug/opencl-force-fail?blocks=tag1,tag2[&restart=1]
+     * stores OpenCL kernel block tags that must fail to build, to exercise the soft kernel loading
+     * on devices whose GPU compiler accepts every kernel. blocks= (empty) clears it. Kernels are
+     * built once per process, so restart=1 kills the process after replying and arms the
+     * watchdog alarm to bring the service back.
+     */
+    private void handleOpenclForceFail(OutputStream outputStream, Map<String, String> queryParams,
+                                       Socket clientSocket) throws IOException {
+        if (clientSocket == null || clientSocket.getInetAddress() == null
+                || !clientSocket.getInetAddress().isLoopbackAddress()) {
+            sendErrorResponse(outputStream, 403, "loopback only");
+            return;
+        }
+        String previous = ModelManager.readOpenclForceFail(context);
+        if (queryParams.containsKey("blocks")) {
+            String blocks = queryParams.get("blocks");
+            ModelManager.writeOpenclForceFail(context, blocks != null ? blocks.trim() : "");
+        }
+        String current = ModelManager.readOpenclForceFail(context);
+        boolean restart = "1".equals(queryParams.get("restart")) || "true".equals(queryParams.get("restart"));
+        try {
+            JSONObject json = new JSONObject();
+            json.put("previous", previous);
+            json.put("blocks", current);
+            json.put("restart", restart);
+            json.put("note", "takes effect at the first GPU load of a new process");
+            sendJsonResponse(outputStream, 200, json.toString());
+        } catch (JSONException e) {
+            sendErrorResponse(outputStream, 500, e.getMessage());
+            return;
+        }
+        outputStream.flush();
+        if (restart) {
+            DiagnosticsLogger.logRecoveryEvent(context, "debug-restart",
+                    "opencl-force-fail restart blocks=" + current);
+            RecoveryScheduler.schedule(context, 5_000L);
+            DiagnosticsLogger.clearGenerationInProgress(context);
+            DiagnosticsLogger.markIntentionalSelfKill(context, android.os.Process.myPid(), "debug-restart");
+            new Thread(() -> {
+                try { Thread.sleep(500); } catch (InterruptedException ignored) { }
+                android.os.Process.killProcess(android.os.Process.myPid());
+            }, "debug-restart").start();
+        }
+    }
+
     private void handleDiagnostics(OutputStream outputStream, Map<String, String> queryParams) throws IOException {
         String which = queryParams.containsKey("file") ? queryParams.get("file") : "process";
         File file;

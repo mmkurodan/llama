@@ -5042,6 +5042,27 @@ Java_com_micklab_llama_LlamaNative_free(
 }
 
 // ---------------- JNI: getChatTemplate ----------------
+// Test hook for the OpenCL soft kernel loading: sets GGML_OPENCL_FORCE_FAIL (block
+// tags to fail on purpose). Takes effect when the OpenCL kernels are next built,
+// i.e. the first GPU load of a fresh process. Empty string clears it.
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_micklab_llama_LlamaNative_setOpenclForceFail(
+        JNIEnv *env, jobject /*thiz*/, jstring jblocks
+) {
+    std::string blocks;
+    if (jblocks) {
+        const char * c = env->GetStringUTFChars(jblocks, nullptr);
+        if (c) { blocks = c; env->ReleaseStringUTFChars(jblocks, c); }
+    }
+    if (blocks.empty()) {
+        unsetenv("GGML_OPENCL_FORCE_FAIL");
+    } else {
+        setenv("GGML_OPENCL_FORCE_FAIL", blocks.c_str(), 1);
+        log_to_file("setOpenclForceFail: GGML_OPENCL_FORCE_FAIL=" + blocks, GGML_LOG_LEVEL_WARN);
+    }
+}
+
 extern "C"
 JNIEXPORT jstring JNICALL
 Java_com_micklab_llama_LlamaNative_getGpuKernelWarning(

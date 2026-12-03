@@ -42,6 +42,7 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 #include <fstream>
 #include <vector>
 #include <cctype>
+#include <algorithm>
 #include <string>
 #include <cmath>
 #include <map>
@@ -68,6 +69,10 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 // one kernel the driver's compiler cannot build no longer kills every model.
 static thread_local int  g_cl_kload_soft = 0;
 static thread_local bool g_cl_kload_err  = false;
+// Test hook: GGML_OPENCL_FORCE_FAIL="tag1,tag2" (case-insensitive block tags, see
+// ggml_cl_kload_tag) makes those blocks fail to build, to exercise the soft path
+// on devices whose compiler accepts every kernel.
+static thread_local bool g_cl_kload_force_fail = false;
 
 #define CL_CHECK(err)                                               \
     do {                                                            \
@@ -1673,6 +1678,12 @@ static cl_program build_program_from_source(ggml_backend_opencl_context * backen
 
     // Try the on-disk binary cache first. Falls through silently on miss or
     // any failure; never blocks the build path. Disabled cache => nullptr.
+    if (g_cl_kload_soft > 0 && g_cl_kload_force_fail) {
+        GGML_LOG_WARN("ggml_opencl: [soft-load] forced build failure (GGML_OPENCL_FORCE_FAIL)\n");
+        g_cl_kload_err = true;
+        return nullptr;
+    }
+
     cl_program p_cached = cl_program_cache_try_load(
         backend_ctx->program_cache, ctx, dev, program_buffer, compile_opts);
     if (p_cached != nullptr) {
@@ -1859,6 +1870,18 @@ static void ggml_cl_kload_tag(ggml_backend_opencl_context * ctx, const char * ta
         g_cl_kload_err = false;
     }
     ctx->kload_cur_tag = tag;
+
+    g_cl_kload_force_fail = false;
+    const char * force = getenv("GGML_OPENCL_FORCE_FAIL");
+    if (tag && force && *force) {
+        std::string list = std::string(",") + force + ",";
+        std::string key  = std::string(",") + tag + ",";
+        for (auto & c : list) { c = (char) tolower((unsigned char) c); }
+        for (auto & c : key)  { c = (char) tolower((unsigned char) c); }
+        list.erase(std::remove(list.begin(), list.end(), ' '), list.end());
+        key.erase(std::remove(key.begin(), key.end(), ' '), key.end());
+        g_cl_kload_force_fail = list.find(key) != std::string::npos;
+    }
 }
 
 static bool ggml_cl_kload_op_ok(const ggml_backend_opencl_context * ctx, const ggml_tensor * op) {
@@ -8160,6 +8183,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
     load_cl_kernels_gemm_coopk(backend_ctx);
 #endif // GGML_OPENCL_USE_ADRENO_KERNELS
     ggml_cl_kload_tag(backend_ctx, nullptr);
+    g_cl_kload_force_fail = false;
     g_cl_kload_soft--;
     GGML_LOG_CONT("\n");
     if (backend_ctx->kload_any_failed) {

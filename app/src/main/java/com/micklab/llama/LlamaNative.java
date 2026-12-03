@@ -29,6 +29,8 @@ public class LlamaNative {
     public native String initWithMmproj(String modelPath, String mmprojPath, boolean enableAudio);
     /** Last "[soft-load]" summary from the OpenCL backend ("" if every GPU kernel compiled). */
     public native String getGpuKernelWarning();
+    /** Test hook: OpenCL kernel block tags to fail on purpose ("" clears). See ggml-opencl soft loading. */
+    public native void setOpenclForceFail(String blocks);
 
     /**
      * Cheaply check (GGUF metadata only, without building the model) whether {@code mmprojPath}
