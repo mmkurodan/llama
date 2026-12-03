@@ -644,9 +644,11 @@ public class ModelManager {
                     && configuredModelFile.getAbsolutePath().equals(currentModelPath)
                     && Objects.equals(projectorResolution.projectorPath, currentConfiguredMmprojPath)
                     // バックエンド設定が変わったら別物として再ロードさせる (NPU/GPU はロード時にしか効かない)
-                    && config.backendType == currentBackendType
+                    // compare the effective values (GPU profiles run on CPU once the GPU is unusable),
+                    // without mutating the caller's config, which may be saved later
+                    && effectiveBackendType(config) == currentBackendType
                     && config.npuEnabled == currentNpuEnabled
-                    && config.gpuOffloadLayers == currentGpuOffloadLayers
+                    && effectiveGpuLayers(config) == currentGpuOffloadLayers
                     // use_mmap / KV cache 量子化も同様にロード時にしか効かないため、変更時は再ロードが必要
                     && config.useMmap == currentUseMmap
                     && config.kvCacheTypeK == currentKvCacheTypeK
@@ -889,6 +891,7 @@ public class ModelManager {
         downloadingConfigName = configName;
         try {
             ConfigurationManager.Configuration config = configManager.loadConfiguration(configName);
+            applyGpuUnusableOverride(config);
             // Apply per-request n_ctx override (from options.num_ctx) if set.
             if (nCtxOverrideForNextLoad > 0) {
                 config.nCtx = nCtxOverrideForNextLoad;
@@ -1311,6 +1314,31 @@ public class ModelManager {
     }
 
     private boolean gpuKernelWarningReported = false;
+    /** Set when the OpenCL backend reported missing core kernels: GPU cannot work in this process. */
+    private volatile boolean gpuUnusableInProcess = false;
+
+    /**
+     * Once the GPU is known to be unusable in this process (core OpenCL kernels failed to build;
+     * kernels are built once per process), load GPU profiles on CPU directly. Without this, every
+     * request would reload: try GPU, fail, fall back to CPU, then mismatch the GPU profile again.
+     * In-memory only; the saved profile keeps its GPU setting.
+     */
+    private int effectiveBackendType(ConfigurationManager.Configuration config) {
+        return gpuUnusableInProcess ? ConfigurationManager.Configuration.BACKEND_CPU : config.backendType;
+    }
+
+    private int effectiveGpuLayers(ConfigurationManager.Configuration config) {
+        return gpuUnusableInProcess && config.backendType != ConfigurationManager.Configuration.BACKEND_CPU
+                ? 0 : config.gpuOffloadLayers;
+    }
+
+    private void applyGpuUnusableOverride(ConfigurationManager.Configuration config) {
+        if (gpuUnusableInProcess && config != null
+                && config.backendType != ConfigurationManager.Configuration.BACKEND_CPU) {
+            config.backendType = ConfigurationManager.Configuration.BACKEND_CPU;
+            config.gpuOffloadLayers = 0;
+        }
+    }
 
     private static final String OPENCL_FORCE_FAIL_FILE = "opencl_force_fail.txt";
 
@@ -1361,6 +1389,9 @@ public class ModelManager {
         }
         if (warning == null || warning.trim().isEmpty()) {
             return;
+        }
+        if (warning.contains("core kernels missing")) {
+            gpuUnusableInProcess = true;
         }
         gpuKernelWarningReported = true;
         Log.w(TAG, "GPU kernel soft-load: " + warning);
