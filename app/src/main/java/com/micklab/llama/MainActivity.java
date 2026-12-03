@@ -1723,22 +1723,133 @@ public class MainActivity extends Activity {
 
         clearPendingModelLoadMarker();
 
-        String message = describeInterruptedLoadCause(DiagnosticsLogger.getLastExitSummary(this))
+        DiagnosticsLogger.ExitSummary exit = DiagnosticsLogger.getLastExitSummary(this);
+        final boolean gpuLoad = pendingLoad.wasGpuLoad();
+        final String configName = pendingLoad.getConfigName().trim();
+        final boolean canRetry = gpuLoad && !configName.isEmpty();
+
+        String message = describeInterruptedLoadCause(exit)
+                + describeGpuContextForInterruptedLoad(exit, pendingLoad)
                 + localizedText("\n\nプロファイル: ", "\n\nProfile: ")
                 + profileName
                 + localizedText("\nモデル: ", "\nModel: ")
                 + modelName
-                + localizedText(
+                + localizedText("\nバックエンド: ", "\nBackend: ")
+                + describeBackendOfPendingLoad(pendingLoad)
+                + localizedText("\n終了理由: ", "\nExit reason: ")
+                + describeExitTechnical(exit)
+                + (canRetry
+                ? localizedText(
+                "\n\n自動では再試行しません。下のボタンで GPU のまま再試行できます。",
+                "\n\nNo automatic retry was performed. You can retry on GPU with the buttons below.")
+                : localizedText(
                 "\n\n再試行は行いません。必要な場合は Settings から改めて Load Model を実行してください。",
-                "\n\nNo automatic retry was performed. If needed, load the model again from Settings.");
+                "\n\nNo automatic retry was performed. If needed, load the model again from Settings."));
 
-        new AlertDialog.Builder(this)
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
                 .setTitle(localizedText("中断されたモデルロード", "Interrupted Model Load"))
                 .setMessage(message)
                 .setCancelable(false)
-                .setPositiveButton("OK", (dialog, which) -> showStartupInstructionsIfNeeded())
-                .show();
+                .setPositiveButton("OK", (dialog, which) -> showStartupInstructionsIfNeeded());
+        if (canRetry) {
+            builder.setNeutralButton(localizedText("GPUで再試行", "Retry on GPU"),
+                    (dialog, which) -> retryInterruptedLoad(configName, false));
+            builder.setNegativeButton(localizedText("GPU層を減らして再試行", "Fewer GPU layers"),
+                    (dialog, which) -> retryInterruptedLoad(configName, true));
+        }
+        builder.show();
         return true;
+    }
+
+    /** Backend/GPU-layer summary of the interrupted load, for the recovery dialog. */
+    private String describeBackendOfPendingLoad(PendingModelLoadStore.PendingLoad load) {
+        if (load.getBackendType() < 0) {
+            return localizedText("不明", "Unknown");
+        }
+        if (load.getBackendType() == ConfigurationManager.Configuration.BACKEND_CPU) {
+            return "CPU";
+        }
+        int layers = load.getGpuLayers();
+        String layerText = layers == PendingModelLoadStore.UNKNOWN_LAYERS ? "?"
+                : (layers < 0 ? localizedText("全層", "all") : String.valueOf(layers));
+        return "GPU (OpenCL), " + localizedText("GPU層: ", "GPU layers: ") + layerText;
+    }
+
+    /** Raw ApplicationExitInfo data so a user report pins the cause (MemoryLimiter / exit(1) / SIGSEGV). */
+    private String describeExitTechnical(DiagnosticsLogger.ExitSummary exit) {
+        if (exit.reason == DiagnosticsLogger.EXIT_REASON_UNAVAILABLE) {
+            return localizedText("取得できません", "unavailable");
+        }
+        StringBuilder sb = new StringBuilder(DiagnosticsLogger.exitReasonName(exit.reason))
+                .append(" status=").append(exit.status);
+        if (!exit.description.trim().isEmpty()) {
+            sb.append(" (").append(exit.description.trim()).append(")");
+        }
+        if (exit.rssBytes > 0) {
+            sb.append(" RSS≈").append(formatMb(exit.rssBytes));
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Extra sentence for GPU loads: separates an Android per-app memory limit kill, a native abort
+     * during GPU initialization, and a GPU-driver crash, which need different actions.
+     */
+    private String describeGpuContextForInterruptedLoad(DiagnosticsLogger.ExitSummary exit,
+                                                        PendingModelLoadStore.PendingLoad load) {
+        if (exit.description.contains("MemoryLimiter")) {
+            return localizedText(
+                    "\n\nAndroid のアプリ別メモリ上限 (MemoryLimiter) により終了しました。コンテキスト長 (n_ctx) を下げるか、GPU オフロードを増やすとアプリ側のメモリ使用量が減ります。",
+                    "\n\nAndroid's per-app memory limit (MemoryLimiter) ended the process. Lowering the context length (n_ctx) or offloading more to the GPU reduces the app's own memory use.");
+        }
+        if (!load.wasGpuLoad()) {
+            return "";
+        }
+        if (exit.reason == ApplicationExitInfo.REASON_EXIT_SELF && exit.status != 0) {
+            return localizedText(
+                    "\n\nGPU 初期化中にネイティブライブラリが終了しました（GPU ドライバがカーネルをコンパイルできなかった可能性があります）。このバージョンではその場合も終了せず、該当処理のみ CPU で実行するため、GPU のまま再試行してください。",
+                    "\n\nThe native library exited during GPU initialization (the GPU driver may have failed to compile a kernel). This version no longer exits in that case and runs only the affected operations on CPU, so please retry on GPU.");
+        }
+        boolean nativeCrash = exit.reason == ApplicationExitInfo.REASON_CRASH_NATIVE
+                || (exit.reason == ApplicationExitInfo.REASON_SIGNALED
+                && (exit.status == 6 || exit.status == 11 || exit.status == 7 || exit.status == 4));
+        if (nativeCrash) {
+            return localizedText(
+                    "\n\nGPU 使用中のネイティブクラッシュです。GPU ドライバ内で発生した可能性があります。GPU のまま再試行するか、GPU 層を減らして再試行してください。続く場合はログ（Log Settings → MAX DEBUG → View Log → Download）を送っていただけると助かります。",
+                    "\n\nThis was a native crash while using the GPU, possibly inside the GPU driver. Retry on GPU, or retry with fewer GPU layers. If it keeps happening, please send the log (Log Settings → MAX DEBUG → View Log → Download).");
+        }
+        return "";
+    }
+
+    /** Re-runs the interrupted load on GPU, optionally halving the GPU offload layers first. */
+    private void retryInterruptedLoad(String configName, boolean fewerGpuLayers) {
+        showStartupInstructionsIfNeeded();
+        new Thread(() -> {
+            try {
+                if (fewerGpuLayers) {
+                    ConfigurationManager.Configuration cfg = configManager.loadConfiguration(configName);
+                    int before = cfg.gpuOffloadLayers;
+                    cfg.gpuOffloadLayers = before < 0 ? 20 : Math.max(1, before / 2);
+                    configManager.saveConfiguration(cfg);
+                    appendMessage("GPU layers: " + (before < 0 ? "all" : String.valueOf(before))
+                            + " -> " + cfg.gpuOffloadLayers + " (" + configName + ")");
+                }
+                appendMessage("Retrying model load on GPU: " + configName);
+                boolean ok = modelManager.loadConfiguration(configName);
+                if (ok) {
+                    appendMessage("Model loaded: " + configName);
+                } else {
+                    showToast(localizedText("モデルの読み込みに失敗しました。設定を確認してください。",
+                            "Failed to load model. Please check Settings."));
+                    appendMessage("Model load failed.");
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "Retry of interrupted load failed", e);
+                appendMessage("Retry failed: " + e.getMessage());
+            } finally {
+                runOnUiThread(this::updateSettingsButtonForBusyState);
+            }
+        }, "interrupted-load-retry").start();
     }
 
     private void showUnreadablePendingLoadDialog() {
@@ -1798,6 +1909,12 @@ public class MainActivity extends Activity {
                 base = base + " (RSS≈" + formatMb(exit.rssBytes) + ")";
             }
             return base;
+        }
+        if (reason == ApplicationExitInfo.REASON_EXIT_SELF && exit.status != 0) {
+            // exit(N) from native code (e.g. ggml aborting on a GPU kernel compile error) — not a user stop.
+            return localizedText(
+                    "前回のモデルロードは、ネイティブライブラリの異常終了（終了コード " + exit.status + "）により中断されました。",
+                    "The previous model load was interrupted because the native library exited abnormally (exit code " + exit.status + ").");
         }
         if (reason == ApplicationExitInfo.REASON_USER_REQUESTED
                 || reason == ApplicationExitInfo.REASON_USER_STOPPED

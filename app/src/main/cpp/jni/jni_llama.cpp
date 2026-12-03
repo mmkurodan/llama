@@ -1634,11 +1634,33 @@ static void ensure_backend_initialized_locked(const char * log_prefix) {
     log_to_file(ss.str(), backend_count == 0 ? GGML_LOG_LEVEL_ERROR : GGML_LOG_LEVEL_INFO);
 }
 
+// [llama-app] GPU soft kernel loading: ggml-opencl logs "[soft-load]" when a
+// kernel block failed to compile on this driver (the affected ops run on CPU
+// instead of the process exiting). Keep the last summary so Java can tell the user.
+static std::mutex  g_gpu_kernel_warning_mutex;
+static std::string g_gpu_kernel_warning;
+
+static void note_gpu_kernel_warning(const std::string & msg) {
+    if (msg.find("[soft-load]") == std::string::npos) return;
+    std::lock_guard<std::mutex> lk(g_gpu_kernel_warning_mutex);
+    // prefer the final summary line ("N kernel block(s) failed: ...")
+    if (g_gpu_kernel_warning.empty() || msg.find("block(s) failed") != std::string::npos) {
+        g_gpu_kernel_warning = msg;
+        while (!g_gpu_kernel_warning.empty() &&
+               (g_gpu_kernel_warning.back() == '\n' || g_gpu_kernel_warning.back() == '\r')) {
+            g_gpu_kernel_warning.pop_back();
+        }
+    }
+}
+
 // ---------------- llama.cpp ログコールバック ----------------
 // 0.17.1 は llama_log_level ではなく ggml_log_level を使う
 static void llama_log_callback(enum ggml_log_level level, const char * text, void * user_data) {
     (void) user_data;
     try {
+        if (text && level == GGML_LOG_LEVEL_ERROR) {
+            note_gpu_kernel_warning(text);
+        }
         const ggml_log_level effective = normalize_log_level(level);
         if (!should_log(effective)) return;
         std::string msg = text ? text : "";
@@ -5020,6 +5042,15 @@ Java_com_micklab_llama_LlamaNative_free(
 }
 
 // ---------------- JNI: getChatTemplate ----------------
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_micklab_llama_LlamaNative_getGpuKernelWarning(
+        JNIEnv *env, jobject /*thiz*/
+) {
+    std::lock_guard<std::mutex> lk(g_gpu_kernel_warning_mutex);
+    return env->NewStringUTF(g_gpu_kernel_warning.c_str());
+}
+
 extern "C"
 JNIEXPORT jstring JNICALL
 Java_com_micklab_llama_LlamaNative_getChatTemplate(

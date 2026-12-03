@@ -1030,7 +1030,8 @@ public class ModelManager {
             if (requiresModelInit) {
                 shouldClearPendingLoad = true;
                 try {
-                    PendingModelLoadStore.writePendingLoad(context, configName, modelPath, config.modelUrl);
+                    PendingModelLoadStore.writePendingLoad(context, configName, modelPath, config.modelUrl,
+                            config.backendType, config.gpuOffloadLayers);
                 } catch (IOException | JSONException e) {
                     Log.e(TAG, "Failed to persist pending model load marker", e);
                     if (listener != null) {
@@ -1143,6 +1144,7 @@ public class ModelManager {
                     Log.i(TAG, "Projector initialized in vision-only mode; audio encoder will be loaded on demand");
                 }
                 currentMmprojPath = multimodalActive ? mmprojPath : null;
+                reportGpuKernelWarningIfAny(config);
             }
 
             // Set parameters from configuration
@@ -1302,6 +1304,38 @@ public class ModelManager {
             }
         }
         llama.setSpeculative(config.mtpEnabled ? mtpPathToUse : "", mtpNDraft, config.mtpEnabled);
+    }
+
+    private boolean gpuKernelWarningReported = false;
+
+    /**
+     * The OpenCL backend no longer exits when the device's GPU compiler rejects a kernel; it keeps
+     * the GPU and runs only the affected ops on CPU. Tell the user once per process, since a slower
+     * model on GPU-capable hardware is otherwise unexplained.
+     */
+    private void reportGpuKernelWarningIfAny(ConfigurationManager.Configuration config) {
+        if (gpuKernelWarningReported
+                || config.backendType == ConfigurationManager.Configuration.BACKEND_CPU) {
+            return;
+        }
+        String warning;
+        try {
+            warning = llama.getGpuKernelWarning();
+        } catch (Throwable t) {   // older native library without the method
+            return;
+        }
+        if (warning == null || warning.trim().isEmpty()) {
+            return;
+        }
+        gpuKernelWarningReported = true;
+        Log.w(TAG, "GPU kernel soft-load: " + warning);
+        DiagnosticsLogger.logEvent(context, "gpu-kernel", warning.trim());
+        if (listener != null) {
+            listener.onError("Some GPU kernels could not be compiled by this device's GPU driver;"
+                    + " those operations run on CPU and the rest stays on GPU."
+                    + "／この端末のGPUドライバで一部のGPUカーネルをコンパイルできなかったため、"
+                    + "該当する処理のみCPUで実行し、それ以外はGPUで動作します。");
+        }
     }
 
     private int safePositive(int value, int fallback) {

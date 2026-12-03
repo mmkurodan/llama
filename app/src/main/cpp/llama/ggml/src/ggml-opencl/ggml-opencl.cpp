@@ -41,6 +41,7 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 #include <cstdint>
 #include <fstream>
 #include <vector>
+#include <cctype>
 #include <string>
 #include <cmath>
 #include <map>
@@ -60,13 +61,25 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 
 #define UNUSED(x) (void)(x)
 
+// [llama-app] Soft kernel loading. While g_cl_kload_soft > 0 (i.e. inside
+// load_cl_kernels and the lazy loaders), a kernel compile/create error is
+// recorded in g_cl_kload_err instead of aborting the process. The failing
+// kernel stays NULL and the ops that need it are rejected in supports_op, so
+// one kernel the driver's compiler cannot build no longer kills every model.
+static thread_local int  g_cl_kload_soft = 0;
+static thread_local bool g_cl_kload_err  = false;
+
 #define CL_CHECK(err)                                               \
     do {                                                            \
         cl_int err_ = (err);                                        \
         if (err_ != CL_SUCCESS) {                                   \
             GGML_LOG_ERROR("ggml_opencl: %s error %d at %s:%d\n",  \
                 #err, err_, __FILE__, __LINE__);                    \
-            GGML_ASSERT(0);                                         \
+            if (g_cl_kload_soft > 0) {                              \
+                g_cl_kload_err = true;                              \
+            } else {                                                \
+                GGML_ASSERT(0);                                     \
+            }                                                       \
         }                                                           \
     } while (0)
 
@@ -659,6 +672,17 @@ struct ggml_backend_opencl_context {
     bool kernels_loaded_argsort = false;
     // rest of the kernels are currently always loaded in alloc_buffer.
     bool kernels_loaded = false;
+
+    // [llama-app] soft kernel loading bookkeeping (see g_cl_kload_soft).
+    const char *             kload_cur_tag = nullptr;
+    std::vector<std::string> kload_failed_tags;
+    bool kload_any_failed  = false;
+    bool kload_core_failed = false;   // unknown/shared kernel failed: reject every op
+    bool kload_mmid_all_disabled = false;
+    bool kload_op_disabled[GGML_OP_COUNT] = {};
+    bool kload_unary_disabled[GGML_UNARY_OP_COUNT] = {};
+    bool kload_mm_type_disabled[GGML_TYPE_COUNT] = {};
+    bool kload_mmid_type_disabled[GGML_TYPE_COUNT] = {};
 
     std::string driver_version;
 
@@ -1330,6 +1354,9 @@ struct ggml_backend_opencl_context {
     }
 
     size_t get_kernel_workgroup_size(cl_kernel kernel) const {
+        if (kernel == nullptr) {
+            return 0;   // [llama-app] kernel failed to build (soft kernel loading)
+        }
         size_t workgroup_size = 0;
         size_t ret_size = 0;
         CL_CHECK(
@@ -1652,7 +1679,10 @@ static cl_program build_program_from_source(ggml_backend_opencl_context * backen
         return p_cached;
     }
 
-    cl_program p = build_program_from_source_ex(ctx, dev, program_buffer, compile_opts, /*fatal=*/true);
+    cl_program p = build_program_from_source_ex(ctx, dev, program_buffer, compile_opts, /*fatal=*/g_cl_kload_soft == 0);
+    if (p == nullptr) {
+        g_cl_kload_err = true;
+    }
 
     // Best-effort save of the freshly-built binary (no-op if cache disabled).
     if (p != nullptr) {
@@ -1670,6 +1700,7 @@ static cl_program build_program_from_binary(cl_context ctx, cl_device_id dev, co
     p = clCreateProgramWithBinary(ctx, 1, &dev, &bin_size, (const unsigned char**)&program_buffer, NULL, &err);
     if(err < 0) {
         GGML_LOG_ERROR("OpenCL error creating program from binary");
+        if (g_cl_kload_soft > 0) { g_cl_kload_err = true; return nullptr; }
         exit(1);
     }
 
@@ -1681,10 +1712,173 @@ static cl_program build_program_from_binary(cl_context ctx, cl_device_id dev, co
         clGetProgramBuildInfo(p, dev, CL_PROGRAM_BUILD_LOG, log_size + 1, program_log, NULL);
         GGML_LOG_ERROR("ggml_opencl: kernel compile error:\n\n%s\n", program_log);
         free(program_log);
+        if (g_cl_kload_soft > 0) { clReleaseProgram(p); g_cl_kload_err = true; return nullptr; }
         exit(1);
     }
 
     return p;
+}
+
+// [llama-app] Map a load_cl_kernels block tag to the ops that must be rejected
+// when that block failed to build. Unknown tags are treated as "core": every op
+// is rejected, which leaves the model on CPU instead of aborting.
+static void ggml_cl_kload_classify(ggml_backend_opencl_context * ctx, const std::string & tag_in) {
+    std::string tag = tag_in;
+    for (auto & c : tag) { c = (char) tolower((unsigned char) c); }
+    auto starts = [&](const char * p) { return tag.rfind(p, 0) == 0; };
+    auto has    = [&](const char * p) { return tag.find(p) != std::string::npos; };
+
+    if (tag == "fwht" || tag == "gemm_coopk") {
+        return;   // optional fast paths that already check their kernels for NULL
+    }
+
+    // weight-type specific matmul kernels
+    static const struct { const char * name; ggml_type type; } kTypes[] = {
+        {"iq2_xxs", GGML_TYPE_IQ2_XXS}, {"iq2_xs", GGML_TYPE_IQ2_XS}, {"iq2_s", GGML_TYPE_IQ2_S},
+        {"iq3_xxs", GGML_TYPE_IQ3_XXS}, {"iq3_s", GGML_TYPE_IQ3_S},
+        {"iq1_s", GGML_TYPE_IQ1_S}, {"iq1_m", GGML_TYPE_IQ1_M},
+        {"iq4_xs", GGML_TYPE_IQ4_XS}, {"iq4_nl", GGML_TYPE_IQ4_NL}, {"mxfp4", GGML_TYPE_MXFP4},
+        {"q1_0", GGML_TYPE_Q1_0}, {"q2_0", GGML_TYPE_Q2_0},
+        {"q2_k", GGML_TYPE_Q2_K}, {"q3_k", GGML_TYPE_Q3_K}, {"q4_k", GGML_TYPE_Q4_K},
+        {"q5_k", GGML_TYPE_Q5_K}, {"q6_k", GGML_TYPE_Q6_K},
+        {"q4_0", GGML_TYPE_Q4_0}, {"q4_1", GGML_TYPE_Q4_1},
+        {"q5_0", GGML_TYPE_Q5_0}, {"q5_1", GGML_TYPE_Q5_1}, {"q8_0", GGML_TYPE_Q8_0},
+    };
+    const bool is_mm = starts("mul_mv") || starts("mul_mm") || starts("mul_mat") ||
+                       starts("gemm_") || starts("gemv_");
+    const bool is_moe = has("moe") || starts("mul_mv_id") || starts("mul_mm_id") ||
+                        starts("mul_mat_id") || starts("transpose_activation_q8");
+    if (is_mm || is_moe) {
+        int type = -1;
+        for (const auto & t : kTypes) {
+            const std::string key = std::string("_") + t.name;
+            size_t pos = tag.find(key);
+            if (pos != std::string::npos) {
+                const size_t end = pos + key.size();
+                if (end == tag.size() || tag[end] == '_' || tag[end] == ' ') { type = t.type; break; }
+            }
+        }
+        if (type < 0 && is_mm) {
+            if (has("f16_f32") || has("f16_f16")) { type = GGML_TYPE_F16; }
+            else if (has("f32_f32"))              { type = GGML_TYPE_F32; }
+            else if (tag == "gemv_noshuffle" || starts("gemv_noshuffle_general") || starts("mul_mat_ab_bi_8x4")) {
+                type = GGML_TYPE_Q4_0;   // Adreno q4_0 GEMV/GEMM paths
+            }
+        }
+        if (is_moe) {
+            if (type >= 0) { ctx->kload_mmid_type_disabled[type] = true; }
+            else           { ctx->kload_mmid_all_disabled = true; }
+            return;
+        }
+        if (type >= 0) {
+            ctx->kload_mm_type_disabled[type]   = true;
+            ctx->kload_mmid_type_disabled[type] = true;
+            if (type == GGML_TYPE_F16 || type == GGML_TYPE_F32) {
+                ctx->kload_op_disabled[GGML_OP_FLASH_ATTN_EXT] = true;   // FA paths reuse f16/f32 GEMMs
+            }
+            return;
+        }
+        ctx->kload_core_failed = true;
+        return;
+    }
+
+    static const struct { const char * tag; ggml_op op; } kOps[] = {
+        {"add_id", GGML_OP_ADD_ID}, {"add", GGML_OP_ADD}, {"mul", GGML_OP_MUL},
+        {"tri", GGML_OP_TRI}, {"fill", GGML_OP_FILL}, {"arange", GGML_OP_ARANGE},
+        {"clamp", GGML_OP_CLAMP}, {"diag", GGML_OP_DIAG}, {"glu", GGML_OP_GLU},
+        {"lightning_indexer", GGML_OP_LIGHTNING_INDEXER}, {"top_k_mask", GGML_OP_TOP_K_MASK},
+        {"top_k", GGML_OP_TOP_K}, {"get_rows", GGML_OP_GET_ROWS}, {"solve_tri_f32", GGML_OP_SOLVE_TRI},
+        {"im2col_3d_f32", GGML_OP_IM2COL_3D}, {"im2col_3d_f16", GGML_OP_IM2COL_3D},
+        {"im2col_f32", GGML_OP_IM2COL}, {"im2col_f16", GGML_OP_IM2COL},
+        {"norm", GGML_OP_NORM}, {"rms_norm", GGML_OP_RMS_NORM}, {"l2_norm", GGML_OP_L2_NORM},
+        {"group_norm", GGML_OP_GROUP_NORM}, {"rope", GGML_OP_ROPE}, {"scale", GGML_OP_SCALE},
+        {"softmax_f32", GGML_OP_SOFT_MAX}, {"softmax_f16", GGML_OP_SOFT_MAX},
+        {"softmax_4_f32", GGML_OP_SOFT_MAX}, {"softmax_4_f16", GGML_OP_SOFT_MAX},
+        {"div", GGML_OP_DIV}, {"sqr", GGML_OP_SQR}, {"sqrt", GGML_OP_SQRT}, {"mean", GGML_OP_MEAN},
+        {"sub", GGML_OP_SUB}, {"sum_rows", GGML_OP_SUM_ROWS}, {"cumsum", GGML_OP_CUMSUM},
+        {"repeat", GGML_OP_REPEAT}, {"pad", GGML_OP_PAD}, {"upscale", GGML_OP_UPSCALE},
+        {"concat", GGML_OP_CONCAT}, {"timestep_embedding", GGML_OP_TIMESTEP_EMBEDDING},
+        {"set_rows", GGML_OP_SET_ROWS}, {"conv2d", GGML_OP_CONV_2D}, {"conv2_dw", GGML_OP_CONV_2D_DW},
+        {"ssm_conv", GGML_OP_SSM_CONV}, {"ssm_scan", GGML_OP_SSM_SCAN},
+        {"gated_delta_net", GGML_OP_GATED_DELTA_NET},
+        {"kernel_flash_attn_f32_f16_bin", GGML_OP_FLASH_ATTN_EXT},
+    };
+    for (const auto & o : kOps) {
+        if (tag == o.tag) { ctx->kload_op_disabled[o.op] = true; return; }
+    }
+    if (tag == "cpy") {
+        ctx->kload_op_disabled[GGML_OP_CPY]  = true;
+        ctx->kload_op_disabled[GGML_OP_DUP]  = true;
+        ctx->kload_op_disabled[GGML_OP_CONT] = true;
+        return;
+    }
+    if (tag == "dsv4_hc") {
+        ctx->kload_op_disabled[GGML_OP_DSV4_HC_PRE]  = true;
+        ctx->kload_op_disabled[GGML_OP_DSV4_HC_POST] = true;
+        return;
+    }
+    static const struct { const char * tag; ggml_unary_op uop; } kUnary[] = {
+        {"relu", GGML_UNARY_OP_RELU}, {"silu", GGML_UNARY_OP_SILU}, {"sigmoid", GGML_UNARY_OP_SIGMOID},
+        {"tanh", GGML_UNARY_OP_TANH}, {"neg", GGML_UNARY_OP_NEG}, {"exp", GGML_UNARY_OP_EXP},
+        {"expm1", GGML_UNARY_OP_EXPM1}, {"abs", GGML_UNARY_OP_ABS}, {"softplus", GGML_UNARY_OP_SOFTPLUS},
+    };
+    for (const auto & u : kUnary) {
+        if (tag == u.tag) { ctx->kload_unary_disabled[u.uop] = true; return; }
+    }
+    if (tag == "gelu") {
+        ctx->kload_unary_disabled[GGML_UNARY_OP_GELU]       = true;
+        ctx->kload_unary_disabled[GGML_UNARY_OP_GELU_QUICK] = true;
+        ctx->kload_unary_disabled[GGML_UNARY_OP_GELU_ERF]   = true;
+        return;
+    }
+    if (tag == "unary_ext") {
+        for (ggml_unary_op u : { GGML_UNARY_OP_SGN, GGML_UNARY_OP_STEP, GGML_UNARY_OP_ELU,
+                                 GGML_UNARY_OP_HARDSWISH, GGML_UNARY_OP_HARDSIGMOID, GGML_UNARY_OP_FLOOR,
+                                 GGML_UNARY_OP_CEIL, GGML_UNARY_OP_ROUND, GGML_UNARY_OP_TRUNC }) {
+            ctx->kload_unary_disabled[u] = true;
+        }
+        return;
+    }
+    // "adreno xmem sdpa" is only used by flash attention.
+    if (starts("adreno xmem sdpa")) { ctx->kload_op_disabled[GGML_OP_FLASH_ATTN_EXT] = true; return; }
+
+    ctx->kload_core_failed = true;   // cvt, transpose, quant_a_q8_1, repack, unknown ...
+}
+
+// Close the current tag (recording a failure if one happened since it opened)
+// and open the next one. tag == nullptr just closes.
+static void ggml_cl_kload_tag(ggml_backend_opencl_context * ctx, const char * tag) {
+    if (g_cl_kload_err) {
+        const std::string name = ctx->kload_cur_tag ? ctx->kload_cur_tag : "(start)";
+        GGML_LOG_ERROR("ggml_opencl: [soft-load] kernel block '%s' failed to build; "
+                       "ops that need it will run on CPU\n", name.c_str());
+        ctx->kload_failed_tags.push_back(name);
+        ctx->kload_any_failed = true;
+        ctx->disable_fusion   = true;   // fused paths do not check for missing kernels
+        ggml_cl_kload_classify(ctx, name);
+        g_cl_kload_err = false;
+    }
+    ctx->kload_cur_tag = tag;
+}
+
+static bool ggml_cl_kload_op_ok(const ggml_backend_opencl_context * ctx, const ggml_tensor * op) {
+    if (!ctx->kload_any_failed) {
+        return true;
+    }
+    if (ctx->kload_core_failed || ctx->kload_op_disabled[op->op]) {
+        return false;
+    }
+    switch (op->op) {
+        case GGML_OP_UNARY:
+            return !ctx->kload_unary_disabled[ggml_get_unary_op(op)];
+        case GGML_OP_MUL_MAT:
+            return !(op->src[0] && ctx->kload_mm_type_disabled[op->src[0]->type]);
+        case GGML_OP_MUL_MAT_ID:
+            return !(ctx->kload_mmid_all_disabled ||
+                     (op->src[0] && ctx->kload_mmid_type_disabled[op->src[0]->type]));
+        default:
+            return true;
+    }
 }
 
 static void load_cl_kernels_argmax(ggml_backend_opencl_context *backend_ctx) {
@@ -1701,9 +1895,13 @@ static void load_cl_kernels_argmax(ggml_backend_opencl_context *backend_ctx) {
 #else
         const std::string kernel_src = read_file("argmax.cl");
 #endif
+        g_cl_kload_soft++;   // [llama-app] on failure kernel stays NULL -> supports_op returns false
         cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
         CL_CHECK((backend_ctx->kernel_argmax_f32_i32 = clCreateKernel(prog, "kernel_argmax_f32_i32", &err), err));
-        CL_CHECK(clReleaseProgram(prog));
+        if (prog) { CL_CHECK(clReleaseProgram(prog)); }
+        if (err != CL_SUCCESS) { backend_ctx->kernel_argmax_f32_i32 = nullptr; }
+        g_cl_kload_soft--;
+        g_cl_kload_err = false;
         backend_ctx->kernels_loaded_argmax = true;
     }
 }
@@ -1760,10 +1958,14 @@ static void load_cl_kernels_argsort(ggml_backend_opencl_context *backend_ctx) {
 #else
         const std::string kernel_src = read_file("argsort.cl");
 #endif
+        g_cl_kload_soft++;   // [llama-app] on failure kernel stays NULL -> supports_op returns false
         backend_ctx->program_argsort_f32_i32 =
             build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
 
         CL_CHECK((backend_ctx->kernel_argsort_f32_i32 = clCreateKernel(backend_ctx->program_argsort_f32_i32, "kernel_argsort_f32_i32", &err), err));
+        if (err != CL_SUCCESS) { backend_ctx->kernel_argsort_f32_i32 = nullptr; }
+        g_cl_kload_soft--;
+        g_cl_kload_err = false;
         backend_ctx->kernels_loaded_argsort = true;
     }
 }
@@ -1980,6 +2182,12 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 
     GGML_LOG_INFO("ggml_opencl: loading OpenCL kernels");
 
+    // [llama-app] soft kernel loading: a block that fails to build is recorded
+    // (ggml_cl_kload_tag) instead of exit(1)/GGML_ASSERT.
+    g_cl_kload_soft++;
+    g_cl_kload_err = false;
+
+    ggml_cl_kload_tag(backend_ctx, "add");
     // add
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -1999,6 +2207,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "add_id");
     // add_id
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2015,6 +2224,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mat_id_utils");
     // mul_mat_id_utils
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2030,6 +2240,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "moe_sort_by_expert");
     // moe_sort_by_expert
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2050,6 +2261,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "moe_add_id_glu");
     // moe_add_id_glu
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2067,6 +2279,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "tri");
     // tri
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2085,6 +2298,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         CL_CHECK(clReleaseProgram(prog));
     }
 
+    ggml_cl_kload_tag(backend_ctx, "fill");
     // fill
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2103,6 +2317,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         CL_CHECK(clReleaseProgram(prog));
     }
 
+    ggml_cl_kload_tag(backend_ctx, "arange");
     // arange
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2121,6 +2336,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         CL_CHECK(clReleaseProgram(prog));
     }
 
+    ggml_cl_kload_tag(backend_ctx, "clamp");
     // clamp
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2138,6 +2354,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "cpy");
     // cpy
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2172,6 +2389,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "cvt");
     // cvt
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2289,6 +2507,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "diag");
     // diag
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2306,6 +2525,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gelu");
     // gelu
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2327,6 +2547,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "glu");
     // glu
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2355,6 +2576,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "lightning_indexer");
     // lightning_indexer
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2370,6 +2592,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "top_k");
     // top_k
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2386,6 +2609,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "top_k_mask");
     // top_k_mask
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2407,6 +2631,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "get_rows");
     // get_rows
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2426,6 +2651,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "solve_tri_f32");
     // solve_tri_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2443,6 +2669,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         CL_CHECK(clReleaseProgram(prog));
     }
 
+    ggml_cl_kload_tag(backend_ctx, "im2col_f32");
     // im2col_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2459,6 +2686,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "im2col_f16");
     // im2col_f16
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2475,6 +2703,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "im2col_3d_f32");
     // im2col_3d_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2492,6 +2721,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "im2col_3d_f16");
     // im2col_3d_f16
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2509,6 +2739,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q4_0_f32");
     // mul_mv_q4_0_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2525,6 +2756,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q4_0_f32_v");
     // mul_mv_q4_0_f32_v
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2541,6 +2773,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q4_0_f32_8x_flat");
     // mul_mv_q4_0_f32_8x_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2557,6 +2790,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q4_0_f32_1d_8x_flat");
     // mul_mv_q4_0_f32_1d_8x_flat
     // This kernel does not compiler on Adreno cl compiler 38.01. Skip it for
     // those compiler versions since it is anyway not used for Adreno.
@@ -2578,6 +2812,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q4_0_f32_1d_16x_flat");
     // mul_mv_q4_0_f32_1d_16x_flat
     // This kernel does not compiler on Adreno cl compiler 38.01. Skip it for
     // those compiler versions since it is anyway not used for Adreno.
@@ -2598,6 +2833,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q4_1_f32");
     // mul_mv_q4_1_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2615,6 +2851,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q4_1_f32_flat");
     // mul_mv_q4_1_f32_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2632,6 +2869,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q2_k_f32_flat");
     // mul_mv_q2_k_f32_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2647,6 +2885,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_q2_k_f32_l4_lm");
     // mul_mm_q2_k_f32_l4_lm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2662,6 +2901,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q2_k_f32");
     // mul_mv_q2_k_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2679,6 +2919,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q3_k_f32_flat");
     // mul_mv_q3_k_f32_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2694,6 +2935,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_q3_k_f32_l4_lm");
     // mul_mm_q3_k_f32_l4_lm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2717,6 +2959,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
     const std::string iq2_s_grid_src = read_file("iq2_s_grid.cl");
 #endif
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_iq2_s_f32_flat");
     // mul_mv_iq2_s_f32_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2732,6 +2975,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_iq2_s_f32_l4_lm");
     // mul_mm_iq2_s_f32_l4_lm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2755,6 +2999,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
     const std::string iq2_xs_grid_src = read_file("iq2_xs_grid.cl");
 #endif
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_iq2_xs_f32_flat");
     // mul_mv_iq2_xs_f32_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2770,6 +3015,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_iq2_xs_f32_l4_lm");
     // mul_mm_iq2_xs_f32_l4_lm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2793,6 +3039,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
     const std::string iq2_xxs_grid_src = read_file("iq2_xxs_grid.cl");
 #endif
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_iq2_xxs_f32_flat");
     // mul_mv_iq2_xxs_f32_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2808,6 +3055,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_iq2_xxs_f32_l4_lm");
     // mul_mm_iq2_xxs_f32_l4_lm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2823,6 +3071,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_iq2_xxs_f32");
     // mul_mv_iq2_xxs_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2838,6 +3087,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_iq2_xs_f32");
     // mul_mv_iq2_xs_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2853,6 +3103,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_iq2_s_f32");
     // mul_mv_iq2_s_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2868,6 +3119,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "fwht");
     // fwht
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2892,6 +3144,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q2_0_f32_flat");
     // mul_mv_q2_0_f32_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2907,6 +3160,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_q2_0_f32_l4_lm");
     // mul_mm_q2_0_f32_l4_lm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2922,6 +3176,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q2_0_f32");
     // mul_mv_q2_0_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2945,6 +3200,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
     const std::string iq1_s_grid_src = read_file("iq1_s_grid.cl");
 #endif
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_iq1_s_f32_flat");
     // mul_mv_iq1_s_f32_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2960,6 +3216,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_iq1_s_f32_l4_lm");
     // mul_mm_iq1_s_f32_l4_lm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2975,6 +3232,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_iq1_s_f32");
     // mul_mv_iq1_s_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -2990,6 +3248,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_iq1_m_f32_flat");
     // mul_mv_iq1_m_f32_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3005,6 +3264,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_iq1_m_f32_l4_lm");
     // mul_mm_iq1_m_f32_l4_lm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3020,6 +3280,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_iq1_m_f32");
     // mul_mv_iq1_m_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3043,6 +3304,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
     const std::string iq3_s_grid_src = read_file("iq3_s_grid.cl");
 #endif
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_iq3_s_f32_flat");
     // mul_mv_iq3_s_f32_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3058,6 +3320,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_iq3_s_f32_l4_lm");
     // mul_mm_iq3_s_f32_l4_lm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3073,6 +3336,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_iq3_s_f32");
     // mul_mv_iq3_s_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3096,6 +3360,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
     const std::string iq3_xxs_grid_src = read_file("iq3_xxs_grid.cl");
 #endif
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_iq3_xxs_f32_flat");
     // mul_mv_iq3_xxs_f32_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3111,6 +3376,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_iq3_xxs_f32_l4_lm");
     // mul_mm_iq3_xxs_f32_l4_lm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3126,6 +3392,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_iq3_xxs_f32");
     // mul_mv_iq3_xxs_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3149,6 +3416,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
     const std::string iq4_xs_grid_src = read_file("iq4_xs_grid.cl");
 #endif
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_iq4_xs_f32_flat");
     // mul_mv_iq4_xs_f32_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3164,6 +3432,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_iq4_xs_f32_l4_lm");
     // mul_mm_iq4_xs_f32_l4_lm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3179,6 +3448,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_iq4_xs_f32");
     // mul_mv_iq4_xs_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3194,6 +3464,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q3_k_f32");
     // mul_mv_q3_k_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3211,6 +3482,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q4_k_f32");
     // mul_mv_q4_k_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3228,6 +3500,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q4_k_f32_flat");
     // mul_mv_q4_k_f32_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3245,6 +3518,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q5_0_f32");
     // mul_mv_q5_0_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3262,6 +3536,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q5_0_f32_flat");
     // mul_mv_q5_0_f32_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3279,6 +3554,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q5_1_f32");
     // mul_mv_q5_1_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3296,6 +3572,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q5_1_f32_flat");
     // mul_mv_q5_1_f32_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3313,6 +3590,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q5_k_f32");
     // mul_mv_q5_k_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3330,6 +3608,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q5_k_f32_flat");
     // mul_mv_q5_k_f32_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3346,6 +3625,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         CL_CHECK(clReleaseProgram(prog));
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q6_k_f32");
     // mul_mv_q6_k_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3362,6 +3642,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q6_k_f32_flat");
     // mul_mv_q6_k_f32_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3385,6 +3666,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q8_0_f32");
     // mul_mv_q8_0_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3401,6 +3683,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q8_0_f32_flat");
     // mul_mv_q8_0_f32_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3417,6 +3700,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q1_0_f32");
     // mul_mv_q1_0_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3434,6 +3718,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_q1_0_f32_flat");
     // mul_mv_q1_0_f32_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3451,6 +3736,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_iq4_nl_f32");
     // mul_mv_iq4_nl_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3468,6 +3754,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_iq4_nl_f32_flat");
     // mul_mv_iq4_nl_f32_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3485,6 +3772,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_mxfp4_f32");
     // mul_mv_mxfp4_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3501,6 +3789,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_mxfp4_f32_flat");
     // mul_mv_mxfp4_f32_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3517,6 +3806,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_f16_f16");
     // mul_mv_f16_f16
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3533,6 +3823,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_f16_f32_1row");
     // mul_mv_f16_f32_1row
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3549,6 +3840,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_f16_f32_mrow");
     // mul_mv_f16_f32_mrow (multi-row decode GEMV)
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3569,6 +3861,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_f16_f32_l4");
     // mul_mv_f16_f32_l4
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3635,6 +3928,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_f16_f32");
     // mul_mv_f16_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3651,6 +3945,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_f32_f32");
     // mul_mv_f32_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3678,6 +3973,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mat_f16_f32_tiled");
     // mul_mat_f16_f32_tiled
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3695,6 +3991,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
     }
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    ggml_cl_kload_tag(backend_ctx, "gemm_xmem_f16_f32_os8");
     // gemm_xmem_f16_f32_os8
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3721,6 +4018,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 #endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    ggml_cl_kload_tag(backend_ctx, "Adreno xmem SDPA");
     // Adreno xmem SDPA
     if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3763,6 +4061,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
     }
 #endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_f32_f32_l4_lm");
     // mul_mm_f32_f32_l4_lm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3780,6 +4079,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_f16_f32_l4_lm");
     // mul_mm_f16_f32_l4_lm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3801,6 +4101,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_q4_0_f32_l4_lm");
     // mul_mm_q4_0_f32_l4_lm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3817,6 +4118,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_q4_1_f32_l4_lm");
     // mul_mm_q4_1_f32_l4_lm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3833,6 +4135,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_q5_0_f32_l4_lm");
     // mul_mm_q5_0_f32_l4_lm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3849,6 +4152,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_q5_1_f32_l4_lm");
     // mul_mm_q5_1_f32_l4_lm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3865,6 +4169,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_q8_0_f32_l4_lm");
     // mul_mm_q8_0_f32_l4_lm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3881,6 +4186,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_q1_0_f32_l4_lm");
     // mul_mm_q1_0_f32_l4_lm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3898,6 +4204,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_iq4_nl_f32_l4_lm");
     // mul_mm_iq4_nl_f32_l4_lm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3915,6 +4222,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_q4_k_f32_l4_lm");
     // mul_mm_q4_k_f32_l4_lm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3932,6 +4240,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_q6_k_f32_l4_lm");
     // mul_mm_q6_k_f32_l4_lm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3949,6 +4258,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_q5_k_f32_l4_lm");
     // mul_mm_q5_k_f32_l4_lm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3966,6 +4276,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_f16_f32_kq_kqv");
     // mul_mm_f16_f32_kq_kqv
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -3986,6 +4297,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
     }
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_f16_f32_kq_p8");
     // mul_mm_f16_f32_kq_p8
     if (backend_ctx->gpu_family == ADRENO && backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4005,6 +4317,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
     }
 #endif
 
+    ggml_cl_kload_tag(backend_ctx, "mul");
     // mul
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4024,6 +4337,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "norm");
     // norm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4041,6 +4355,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "relu");
     // relu
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4057,6 +4372,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "rms_norm");
     // rms_norm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4075,6 +4391,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "l2_norm");
     // l2_norm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4092,6 +4409,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "rope");
     // rope
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4115,6 +4433,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "scale");
     // scale
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4133,6 +4452,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "silu");
     // silu
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4150,6 +4470,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "softmax_f32");
     // softmax_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4166,6 +4487,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "softmax_f16");
     // softmax_f16
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4182,6 +4504,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "softmax_4_f32");
     // softmax_4_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4198,6 +4521,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "softmax_4_f16");
     // softmax_4_f16
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4256,6 +4580,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
     }
 #endif
 
+    ggml_cl_kload_tag(backend_ctx, "div");
     // div
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4278,6 +4603,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "sqr");
     // sqr
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4299,6 +4625,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "sqrt");
     // sqrt
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4320,6 +4647,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mean");
     // mean
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4339,6 +4667,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "sub");
     // sub
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4358,6 +4687,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "dsv4_hc");
     // dsv4_hc
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4380,6 +4710,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "sum_rows");
     // sum_rows
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4397,6 +4728,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "cumsum");
     // cumsum
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4415,6 +4747,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         CL_CHECK(clReleaseProgram(prog));
     }
 
+    ggml_cl_kload_tag(backend_ctx, "sigmoid");
     // sigmoid
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4434,6 +4767,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "group_norm");
     // group_norm
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4451,6 +4785,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "repeat");
     // repeat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4469,6 +4804,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "pad");
     // pad
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4490,6 +4826,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         }
     }
 
+    ggml_cl_kload_tag(backend_ctx, "tanh");
     // tanh
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4511,6 +4848,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "neg");
     // neg
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4532,6 +4870,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "exp");
     // exp
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4553,6 +4892,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "expm1");
     // expm1
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4574,6 +4914,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "abs");
     // abs
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4595,6 +4936,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "unary_ext");
     // unary_ext (sgn, step, elu, hardswish, hardsigmoid, floor, ceil, round, trunc)
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4627,6 +4969,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "softplus");
     // softplus
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4648,6 +4991,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "upscale");
     // upscale
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4680,6 +5024,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         }
     }
 
+    ggml_cl_kload_tag(backend_ctx, "concat");
     // concat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4700,6 +5045,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "timestep_embedding");
     // timestep_embedding
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4722,6 +5068,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         }
     }
 
+    ggml_cl_kload_tag(backend_ctx, "set_rows");
     // set_rows
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4749,6 +5096,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "conv2d");
     // conv2d
     {
         #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4790,6 +5138,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                 }
     }
 
+    ggml_cl_kload_tag(backend_ctx, "conv2_dw");
     // conv2_dw
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4807,6 +5156,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "ssm_conv");
     // ssm_conv
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4825,6 +5175,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "ssm_scan");
     // ssm_scan
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4869,6 +5220,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gated_delta_net");
     // gated_delta_net: one kernel per (S_V, KDA, tgpp) triple.
     {
     #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4948,6 +5300,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "moe_combine");
     // moe_combine (fused router-weight mul + cross-expert sum)
     {
     #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4967,6 +5320,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_id_f32_f32");
     // mul_mv_id_f32_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4982,6 +5336,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_id_f32_f32");
     // mul_mm_id_f32_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -4997,6 +5352,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_id_q4_0_f32_8x_flat");
     // mul_mv_id_q4_0_f32_8x_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5013,6 +5369,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_id_q8_0_f32");
     // mul_mv_id_q8_0_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5029,6 +5386,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_id_q8_0_f32_flat");
     // mul_mv_id_q8_0_f32_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5045,6 +5403,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_id_mxfp4_f32");
     // mul_mv_id_mxfp4_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5061,6 +5420,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mv_id_mxfp4_f32_flat");
     // mul_mv_id_mxfp4_f32_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5077,8 +5437,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "Adreno kernels");
     // Adreno kernels
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    ggml_cl_kload_tag(backend_ctx, "transpose");
     // transpose
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5101,6 +5463,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_q1_0_f32");
     // gemm_noshuffle_q1_0_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5116,6 +5479,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_q1_0_f32");
     // gemv_noshuffle_q1_0_f32
     {
         std::string CL_gemv_compile_opts = std::string("-cl-std=") + opencl_c_std +
@@ -5148,6 +5512,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_q3_k_q8_1_dp4a");
     // gemm_noshuffle_q3_k_q8_1_dp4a
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5166,6 +5531,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_q2_0_q8_1_dp4a");
     // gemm_noshuffle_q2_0_q8_1_dp4a
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5184,6 +5550,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_iq4_xs_q8_1_dp4a");
     // gemm_noshuffle_iq4_xs_q8_1_dp4a
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5202,6 +5569,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_iq4_xs_f32");
     // gemm_noshuffle_iq4_xs_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5217,6 +5585,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_q2_0_f32");
     // gemm_noshuffle_q2_0_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5232,6 +5601,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_iq4_xs_f32");
     // gemv_noshuffle_iq4_xs_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5267,6 +5637,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_q2_0_f32");
     // gemv_noshuffle_q2_0_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5306,6 +5677,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_iq1_s_q8_1_dp4a");
     // gemm_noshuffle_iq1_s_q8_1_dp4a
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5324,6 +5696,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_iq1_s_f32");
     // gemm_noshuffle_iq1_s_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5339,6 +5712,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_iq1_s_f32");
     // gemv_noshuffle_iq1_s_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5393,6 +5767,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_iq1_m_q8_1_dp4a");
     // gemm_noshuffle_iq1_m_q8_1_dp4a
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5411,6 +5786,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_iq1_m_f32");
     // gemm_noshuffle_iq1_m_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5426,6 +5802,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_iq1_m_f32");
     // gemv_noshuffle_iq1_m_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5461,6 +5838,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_iq3_s_q8_1_dp4a");
     // gemm_noshuffle_iq3_s_q8_1_dp4a
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5479,6 +5857,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_iq3_s_f32");
     // gemm_noshuffle_iq3_s_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5494,6 +5873,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_iq3_s_f32");
     // gemv_noshuffle_iq3_s_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5548,6 +5928,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_iq3_xxs_q8_1_dp4a");
     // gemm_noshuffle_iq3_xxs_q8_1_dp4a
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5566,6 +5947,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_iq3_xxs_f32");
     // gemm_noshuffle_iq3_xxs_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5581,6 +5963,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_iq3_xxs_f32");
     // gemv_noshuffle_iq3_xxs_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5635,6 +6018,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_iq2_s_q8_1_dp4a");
     // gemm_noshuffle_iq2_s_q8_1_dp4a
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5653,6 +6037,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_iq2_xs_q8_1_dp4a");
     // gemm_noshuffle_iq2_xs_q8_1_dp4a
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5671,6 +6056,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_iq2_xxs_q8_1_dp4a");
     // gemm_noshuffle_iq2_xxs_q8_1_dp4a
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5689,6 +6075,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_iq2_xxs_f32");
     // gemm_noshuffle_iq2_xxs_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5704,6 +6091,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_iq2_xxs_f32");
     // gemv_noshuffle_iq2_xxs_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5758,6 +6146,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_iq2_xs_f32");
     // gemm_noshuffle_iq2_xs_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5773,6 +6162,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_iq2_xs_f32");
     // gemv_noshuffle_iq2_xs_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5827,6 +6217,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_iq2_s_f32");
     // gemm_noshuffle_iq2_s_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5842,6 +6233,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_iq2_s_f32");
     // gemv_noshuffle_iq2_s_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5896,6 +6288,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_q3_k_f32");
     // gemm_noshuffle_q3_k_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5911,6 +6304,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_q3_k_f32");
     // gemv_noshuffle_q3_k_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5952,6 +6346,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_q2_k_f32");
     // gemm_noshuffle_q2_k_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5967,6 +6362,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_q2_k_q8_1_dp4a");
     // gemm_noshuffle_q2_k_q8_1_dp4a
     if (backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -5985,6 +6381,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_q2_k_f32");
     // gemv_noshuffle_q2_k_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6026,6 +6423,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_general");
     // gemv_noshuffle_general
     {
         std::string CL_gemv_compile_opts = std::string("-cl-std=") + opencl_c_std +
@@ -6055,6 +6453,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle");
     // gemv_noshuffle
     {
         // Gemv 2048, 16384
@@ -6131,6 +6530,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mat_Ab_Bi_8x4");
     // mul_mat_Ab_Bi_8x4
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6207,6 +6607,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         }
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_q4_1_f32");
     // gemm_noshuffle_q4_1_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6222,6 +6623,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_q4_1_f32");
     // gemv_noshuffle_q4_1_f32
     {
         std::string CL_gemv_compile_opts = std::string("-cl-std=") + opencl_c_std +
@@ -6246,6 +6648,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_q5_0_f32");
     // gemm_noshuffle_q5_0_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6261,6 +6664,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_q5_0_q8_1_dp4a");
     // gemm_noshuffle_q5_0_q8_1_dp4a (dp4a dense q5_0 prefill GEMM)
     if (backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6277,6 +6681,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_q5_0_f32");
     // gemv_noshuffle_q5_0_f32
     {
         std::string CL_gemv_compile_opts = std::string("-cl-std=") + opencl_c_std +
@@ -6298,6 +6703,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_q5_1_f32");
     // gemm_noshuffle_q5_1_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6313,6 +6719,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_q5_1_f32");
     // gemv_noshuffle_q5_1_f32
     {
         std::string CL_gemv_compile_opts = std::string("-cl-std=") + opencl_c_std +
@@ -6334,6 +6741,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_iq4_nl_f32");
     // gemm_noshuffle_iq4_nl_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6349,6 +6757,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_iq4_nl_q8_1_dp4a");
     // gemm_noshuffle_iq4_nl_q8_1_dp4a (dp4a dense IQ4_NL prefill GEMM)
     if (backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6364,6 +6773,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_q4_0_q8_1_dp4a");
     // gemm_noshuffle_q4_0_q8_1_dp4a (dp4a dense q4_0 prefill GEMM)
     if (backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6380,6 +6790,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_iq4_nl_f32");
     // gemv_noshuffle_iq4_nl_f32
     {
         std::string CL_gemv_compile_opts = std::string("-cl-std=") + opencl_c_std +
@@ -6403,6 +6814,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "mul_mm_q8_0_f32_8x4");
     // mul_mm_q8_0_f32_8x4
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6418,6 +6830,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_q8_0_f32_bin");
     // gemm_noshuffle_q8_0_f32_bin
     {
         size_t bin_size = 0;
@@ -6453,6 +6866,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         }
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_general_q8_0_f32");
     // gemv_noshuffle_general_q8_0_f32
     {
         std::string CL_gemv_compile_opts = std::string("-cl-std=") + opencl_c_std +
@@ -6480,6 +6894,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_q4_k_f32");
     // gemm_noshuffle_q4_k_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6498,6 +6913,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_q4_k_q8_1_dp4a");
     // gemm_noshuffle_q4_k_q8_1_dp4a (dp4a dense prefill GEMM)
     if (backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6537,6 +6953,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_q8_0_q8_1_dp4a");
     // gemm_noshuffle_q8_0_q8_1_dp4a (dp4a dense q8_0 prefill GEMM)
     if (backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6554,6 +6971,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_q5_k_q8_1_dp4a");
     // gemm_noshuffle_q5_k_q8_1_dp4a (dp4a dense prefill GEMM for q5_K)
     if (backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6570,6 +6988,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_q6_k_q8_1_dp4a");
     // gemm_noshuffle_q6_k_q8_1_dp4a (dp4a dense prefill GEMM for q6_K ffn_down/output)
     if (backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6586,6 +7005,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "quant_a_q8_1");
     // quant_a_q8_1 (plain activation q8_1 pre-pass for the dense dp4a GEMM)
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6601,6 +7021,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_q4_k_f32");
     // gemv_noshuffle_q4_k_f32
     {
         std::string CL_gemv_compile_opts = std::string("-cl-std=") + opencl_c_std +
@@ -6640,6 +7061,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_q4_k_f32_o4");
     // gemv_noshuffle_q4_k_f32_o4 — 4-output-per-WI variant for the long-vocab
     // q4_K lm_head/embed GEMV (shares one activation read across 4 output rows).
     {
@@ -6661,6 +7083,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_q4_k_f32_tiled");
     // gemv_noshuffle_q4_k_f32_tiled — tiled-wide canonical layout, default ON
     // (opt out: GGML_OPENCL_Q4K_GEMV_TILED=0; separate convert + GEMV; weights via __global).
     {
@@ -6680,6 +7103,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_q4_K_f32_tiled_dp4a");
     // gemm_noshuffle_q4_K_f32_tiled_dp4a
     if (backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6848,6 +7272,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
             " -cl-mad-enable "
             " -cl-fast-relaxed-math";
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_moe_q4_1_f32_ns");
     // gemv_moe_q4_1_f32_ns
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6864,6 +7289,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_q4_1_f32_ns");
     // gemm_moe_q4_1_f32_ns
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6880,6 +7306,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_q4_1_f32_ns_bin");
     // gemm_moe_q4_1_f32_ns_bin
     {
         size_t bin_size = 0;
@@ -6898,6 +7325,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         }
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_moe_mxfp4_f32");
     // gemv_moe_mxfp4_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6914,6 +7342,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_mxfp4_f32");
     // gemm_moe_mxfp4_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6930,6 +7359,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_moe_q4_0_f32_ns");
     // gemv_moe_q4_0_f32_ns
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6947,6 +7377,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_q4_0_f32_ns");
     // gemm_moe_q4_0_f32_ns
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6964,6 +7395,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_q4_0_f32_ns_bin");
     // gemm_moe_q4_0_f32_ns_bin
     {
         size_t bin_size = 0;
@@ -6982,6 +7414,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         }
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_q8_0_f32_ns");
     // gemm_moe_q8_0_f32_ns
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -6999,6 +7432,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_moe_q5_0_f32_ns");
     // gemv_moe_q5_0_f32_ns
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -7016,6 +7450,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_q5_0_f32_ns");
     // gemm_moe_q5_0_f32_ns
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -7033,6 +7468,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_moe_q5_1_f32_ns");
     // gemv_moe_q5_1_f32_ns
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -7050,6 +7486,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_q5_1_f32_ns");
     // gemm_moe_q5_1_f32_ns
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -7067,6 +7504,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_moe_q4_k_f32_ns");
     // gemv_moe_q4_k_f32_ns
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -7085,6 +7523,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_q4_k_f32_ns");
     // gemm_moe_q4_k_f32_ns
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -7102,6 +7541,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_q4_k_f32_ns_bin");
     // gemm_moe_q4_k_f32_ns_bin
     {
         size_t bin_size = 0;
@@ -7120,6 +7560,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         }
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_q4_k_q8_1_dp4a");
     // gemm_moe_q4_k_q8_1_dp4a (dp4a prefill GEMM)
     if (backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -7137,6 +7578,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_q4_k_q8_1_dp4a_bin");
     // gemm_moe_q4_k_q8_1_dp4a_bin (dp4a prefill GEMM)
     if (backend_ctx->has_integer_dot) {
         size_t bin_size = 0;
@@ -7155,6 +7597,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         }
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_mxfp4_q8_1_dp4a");
     // gemm_moe_mxfp4_q8_1_dp4a (dp4a prefill GEMM)
     if (backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -7172,6 +7615,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_mxfp4_q8_1_dp4a_bin");
     // gemm_moe_mxfp4_q8_1_dp4a_bin (dp4a prefill GEMM)
     if (backend_ctx->has_integer_dot) {
         size_t bin_size = 0;
@@ -7190,6 +7634,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         }
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_mxfp4_q8_1_dp4a_ldck_bin");
     // gemm_moe_mxfp4_q8_1_dp4a_ldck_bin (dp4a prefill GEMM)
     if (backend_ctx->has_integer_dot) {
         size_t bin_size = 0;
@@ -7208,6 +7653,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         }
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_q4_0_q8_1_dp4a");
     // gemm_moe_q4_0_q8_1_dp4a (dp4a prefill GEMM)
     if (backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -7225,6 +7671,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_q4_0_q8_1_dp4a_bin");
     // gemm_moe_q4_0_q8_1_dp4a_bin (dp4a prefill GEMM)
     if (backend_ctx->has_integer_dot) {
         size_t bin_size = 0;
@@ -7243,6 +7690,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         }
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_q8_1_dp4a");
     // gemm_moe_q8_1_dp4a (generic dp4a MoE GEMM; MOE_QT=80 -> q8_0 expert variant)
     if (backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -7272,6 +7720,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "moe_reorder_quant_a_q8_1");
     // moe_reorder_quant_a_q8_1 (fused reorder + q8_1 quant)
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -7289,6 +7738,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "transpose_activation_q8");
     // transpose_activation_q8 (per-tile transpose of q8_1 activations for the ldck dp4a GEMM)
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -7306,6 +7756,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_moe_q5_k_f32_ns");
     // gemv_moe_q5_k_f32_ns
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -7323,6 +7774,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_q5_k_f32_ns");
     // gemm_moe_q5_k_f32_ns
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -7340,6 +7792,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_moe_q6_k_f32_ns");
     // gemv_moe_q6_k_f32_ns
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -7357,6 +7810,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_q6_k_f32_ns");
     // gemm_moe_q6_k_f32_ns
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -7374,6 +7828,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_q6_k_f32_ns_bin");
     // gemm_moe_q6_k_f32_ns_bin
     {
         size_t bin_size = 0;
@@ -7392,6 +7847,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         }
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_q6_k_q8_1_dp4a");
     // gemm_moe_q6_k_q8_1_dp4a (dp4a q6_K MoE prefill GEMM)
     if (backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -7409,6 +7865,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_q6_k_q8_1_dp4a_bin");
     // gemm_moe_q6_k_q8_1_dp4a_bin (dp4a prefill GEMM)
     if (backend_ctx->has_integer_dot) {
         size_t bin_size = 0;
@@ -7427,6 +7884,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         }
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_moe_mxfp4_f32_ns");
     // gemv_moe_mxfp4_f32_ns
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -7445,6 +7903,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_mxfp4_f32_ns");
     // gemm_moe_mxfp4_f32_ns
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -7462,6 +7921,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
             GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_moe_mxfp4_f32_ns_bin");
     // gemm_moe_mxfp4_f32_ns_bin
     {
         size_t bin_size = 0;
@@ -7480,6 +7940,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         }
     }
 
+    ggml_cl_kload_tag(backend_ctx, "moe_reorder_b");
     // moe_reorder_b
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -7497,6 +7958,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_q6_k_f32");
     // gemv_noshuffle_q6_k_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -7521,6 +7983,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_q6_k_f32_o4");
     // gemv_noshuffle_q6_k_f32_o4 — 4-output-per-WI variant, opt-in via
     // GGML_OPENCL_Q6K_GEMV_O4=1 (~3x fewer dispatches on long-vocab lm_head).
     {
@@ -7554,6 +8017,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_q6_k_f32_tiled");
     // gemv_noshuffle_q6_k_f32_tiled — tiled-wide canonical layout, default ON
     // (opt out: GGML_OPENCL_Q6K_GEMV_TILED=0; separate convert + GEMV; weights via __global).
     {
@@ -7575,6 +8039,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_q6_k_f32_tiled");
     // gemm_noshuffle_q6_k_f32_tiled — batched (N>1) GEMM over the same tiled-wide
     // canonical layout, so batched lm_head/embed stays correct + on GPU.
     {
@@ -7594,6 +8059,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_q6_k_f32");
     // gemm_noshuffle_q6_k_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -7611,6 +8077,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemv_noshuffle_q5_k_f32");
     // gemv_noshuffle_q5_k_f32
     {
         std::string CL_gemv_compile_opts = std::string("-cl-std=") + opencl_c_std +
@@ -7635,6 +8102,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "gemm_noshuffle_q5_k_f32");
     // gemm_noshuffle_q5_k_f32
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -7650,6 +8118,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "repack");
     // repack
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -7669,6 +8138,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         GGML_LOG_CONT(".");
     }
 
+    ggml_cl_kload_tag(backend_ctx, "kernel_flash_attn_f32_f16_bin");
     // kernel_flash_attn_f32_f16_bin
     {
         size_t bin_size = 0;
@@ -7686,9 +8156,19 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
             }
         }
     }
+    ggml_cl_kload_tag(backend_ctx, "gemm_coopk");
     load_cl_kernels_gemm_coopk(backend_ctx);
 #endif // GGML_OPENCL_USE_ADRENO_KERNELS
+    ggml_cl_kload_tag(backend_ctx, nullptr);
+    g_cl_kload_soft--;
     GGML_LOG_CONT("\n");
+    if (backend_ctx->kload_any_failed) {
+        std::string list;
+        for (const auto & t : backend_ctx->kload_failed_tags) { list += (list.empty() ? "" : ", ") + t; }
+        GGML_LOG_ERROR("ggml_opencl: [soft-load] %zu kernel block(s) failed: %s%s\n",
+            backend_ctx->kload_failed_tags.size(), list.c_str(),
+            backend_ctx->kload_core_failed ? " (core kernels missing: all ops fall back to CPU)" : "");
+    }
     backend_ctx->kernels_loaded = true;
 }
 
@@ -11794,6 +12274,7 @@ static bool ggml_cl_mul_mat_can_use_fwht(const ggml_backend_opencl_context * bac
     const int64_t n = a->ne[0];
 
     return ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
+           backend_ctx->kernel_fwht[0] != nullptr && backend_ctx->kernel_fwht[1] != nullptr &&
            a->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
            (b->type == GGML_TYPE_F32 || b->type == GGML_TYPE_F16) &&
            n >= 2 && n <= std::numeric_limits<int>::max() && (n & (n - 1)) == 0 && a->ne[1] == n &&
@@ -17826,7 +18307,20 @@ static ggml_backend_buffer_t ggml_backend_opencl_device_buffer_from_ptr(ggml_bac
 }
 
 static bool ggml_backend_opencl_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
-    ggml_cl_init(dev);
+    ggml_backend_opencl_context * backend_ctx = ggml_cl_init(dev);
+    // [llama-app] build the kernels before answering, so ops whose kernels failed
+    // to compile on this driver are kept off the GPU (weights included) instead
+    // of being scheduled here and hitting a NULL kernel later.
+    if (backend_ctx && !backend_ctx->kernels_loaded) {
+        if (!backend_ctx->program_cache_initialized) {
+            backend_ctx->program_cache = cl_program_cache_init(backend_ctx->device);
+            backend_ctx->program_cache_initialized = true;
+        }
+        load_cl_kernels(backend_ctx);
+    }
+    if (backend_ctx && !ggml_cl_kload_op_ok(backend_ctx, op)) {
+        return false;
+    }
     return ggml_opencl_supports_op(dev, op);
 }
 

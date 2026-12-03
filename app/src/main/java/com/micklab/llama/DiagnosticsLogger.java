@@ -176,7 +176,7 @@ public final class DiagnosticsLogger {
         }
     }
 
-    private static String exitReasonName(int reason) {
+    static String exitReasonName(int reason) {
         switch (reason) {
             case ApplicationExitInfo.REASON_EXIT_SELF: return "EXIT_SELF";
             case ApplicationExitInfo.REASON_SIGNALED: return "SIGNALED";
@@ -235,12 +235,20 @@ public final class DiagnosticsLogger {
         /** Non-null (e.g. "proactive-recycle", "user-exit") when the exit was a deliberate self-kill
          *  by this app rather than an external/OOM kill; null otherwise. */
         public final String intentionalSelfKill;
+        /** ApplicationExitInfo#getDescription() (e.g. "MemoryLimiter:AnonSwap"), "" when none. */
+        public final String description;
 
         public ExitSummary(int reason, int status, long rssBytes, String intentionalSelfKill) {
+            this(reason, status, rssBytes, intentionalSelfKill, "");
+        }
+
+        public ExitSummary(int reason, int status, long rssBytes, String intentionalSelfKill,
+                           String description) {
             this.reason = reason;
             this.status = status;
             this.rssBytes = rssBytes;
             this.intentionalSelfKill = intentionalSelfKill;
+            this.description = description != null ? description : "";
         }
     }
 
@@ -269,7 +277,8 @@ public final class DiagnosticsLogger {
             String selfKillKind = info.getReason() == ApplicationExitInfo.REASON_SIGNALED
                     ? intentionalSelfKillKind(context, info.getPid())
                     : null;
-            return new ExitSummary(info.getReason(), info.getStatus(), info.getRss() * 1024L, selfKillKind);
+            return new ExitSummary(info.getReason(), info.getStatus(), info.getRss() * 1024L, selfKillKind,
+                    info.getDescription());
         } catch (Throwable t) {
             Log.w(TAG, "Failed to read last exit summary", t);
             return new ExitSummary(EXIT_REASON_UNAVAILABLE, 0, 0L, null);
