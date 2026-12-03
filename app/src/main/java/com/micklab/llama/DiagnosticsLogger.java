@@ -286,6 +286,48 @@ public final class DiagnosticsLogger {
     }
 
     /**
+     * Exit record of the process that was running at {@code sinceMs}: the OLDEST recorded exit with
+     * timestamp &gt;= sinceMs. Used for the interrupted-load dialog, because later exits (a watchdog
+     * restart, a recycle, a debug restart) may have happened before the UI is opened, and the most
+     * recent exit then describes the wrong process. Falls back to {@link #getLastExitSummary}.
+     */
+    public static ExitSummary getExitSummarySince(Context context, long sinceMs) {
+        if (context == null || sinceMs <= 0 || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return getLastExitSummary(context);
+        }
+        try {
+            ActivityManager activityManager =
+                    (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+            if (activityManager == null) {
+                return getLastExitSummary(context);
+            }
+            List<ApplicationExitInfo> infos =
+                    activityManager.getHistoricalProcessExitReasons(null, 0, 16);   // newest first
+            ApplicationExitInfo match = null;
+            if (infos != null) {
+                for (ApplicationExitInfo info : infos) {
+                    if (info.getTimestamp() >= sinceMs) {
+                        match = info;   // keep walking: we want the oldest one after sinceMs
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if (match == null) {
+                return getLastExitSummary(context);
+            }
+            String selfKillKind = match.getReason() == ApplicationExitInfo.REASON_SIGNALED
+                    ? intentionalSelfKillKind(context, match.getPid())
+                    : null;
+            return new ExitSummary(match.getReason(), match.getStatus(), match.getRss() * 1024L, selfKillKind,
+                    match.getDescription());
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to read exit summary since " + sinceMs, t);
+            return getLastExitSummary(context);
+        }
+    }
+
+    /**
      * Classifies whether an {@link ApplicationExitInfo} reason represents a genuine
      * in-process failure (native/Java crash, kernel signal, OOM/LMK kill, excessive
      * resource kill) rather than an orderly external termination (re-install, force-stop,

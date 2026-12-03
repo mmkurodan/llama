@@ -1723,7 +1723,10 @@ public class MainActivity extends Activity {
 
         clearPendingModelLoadMarker();
 
-        DiagnosticsLogger.ExitSummary exit = DiagnosticsLogger.getLastExitSummary(this);
+        // The exit of the process that was loading, not simply the latest exit: a watchdog restart
+        // or recycle may have ended later processes before the UI was opened.
+        DiagnosticsLogger.ExitSummary exit =
+                DiagnosticsLogger.getExitSummarySince(this, pendingLoad.getCreatedAtMs());
         final boolean gpuLoad = pendingLoad.wasGpuLoad();
         final String configName = pendingLoad.getConfigName().trim();
         final boolean canRetry = gpuLoad && !configName.isEmpty();
