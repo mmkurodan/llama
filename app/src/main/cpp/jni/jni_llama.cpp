@@ -4780,6 +4780,12 @@ static jstring generate_openai_chat_completion_locked(
         if (!chat_params.parser.empty()) {
             parser_params.parser = chat_params.parser;  // direct assignment; load() removed in v0.8.0
         }
+        // v1.1.0: the PEG parser matches special tokens (<tool_call>, </think>, <|tool_call>, ...)
+        // by token id (common_peg_token_parser), not by text.  A text-only common_chat_input has
+        // LLAMA_TOKEN_NULL everywhere, so every token-level rule fails and tool calls come back
+        // as plain content.  Give the generation prompt its token ids, like common_chat_session.
+        parser_params.generation_prompt = common_chat_input_tokenize(
+                llama_model_get_vocab(g_model), chat_params.generation_prompt);
 
         const std::string prompt = chat_params.prompt.str();  // common_chat_prompt → string (v0.8.0)
         const auto stop_sequences = build_chat_stop_sequences(chat_params);
@@ -4909,7 +4915,9 @@ static jstring generate_openai_chat_completion_locked(
 
         common_chat_msg parsed_msg;
         try {
-            parsed_msg = common_chat_parse(common_chat_input{output}, false, parser_params);
+            // Re-tokenize (parse_special) so special-token pieces carry their ids; falls back to
+            // text-only internally if the pieces do not round-trip.
+            parsed_msg = common_chat_parse(common_chat_input_tokenize(vocab, output), false, parser_params);
         } catch (const std::exception & e) {
             log_to_file(std::string("generateOpenAiChatCompletion: parser fallback: ") + e.what(), GGML_LOG_LEVEL_WARN);
             parsed_msg.content = output;

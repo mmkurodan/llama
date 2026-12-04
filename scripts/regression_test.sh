@@ -9,6 +9,12 @@
 #   --no-color      Disable ANSI colors
 #   --timeout N     Per-request timeout in seconds (default: 300)
 #                   Slow profiles (Test05-08 Think, Test10-11 mmproj) use 600s automatically
+#   --vision-profile NAME  Restrict §13 to this vision profile (can repeat)
+#   --log FILE      Also write the run (ANSI-stripped) to FILE
+#                   (default: logs/regression/regression_<timestamp>.log next to the repo,
+#                    or $REGRESSION_LOG_DIR; logs/regression/latest.log always points
+#                    at the most recent run so Claude can read it)
+#   --no-log        Do not write a log file
 #
 # Tests:
 #   1.  API Sanity (/health, /api/tags, /v1/models)
@@ -24,8 +30,13 @@
 #   11. Error handling (unknown model, empty messages, bad tools, malformed JSON)
 #   12. Cross-API consistency (Ollama vs OpenAI same model)
 #   13. Multimodal / mmproj (vision profiles: non-stream, stream, multi-turn, error)
+#   14. MCP / tool calling (MCP SSE server --mcp-url: initialize/tools/list/tools/call,
+#       then per --mcp-model: tool_calls parsed on /v1/chat/completions (non-stream +
+#       stream) and /api/chat, and the full call→MCP→tool-result→answer round trip).
+#       Skipped (not failed) when the MCP server is unreachable.
 #
-# Note: MCP / tool-call tests are handled by a separate script (mcp_test.sh)
+#   --mcp-url URL   MCP SSE endpoint for §14 (default: http://localhost:8000/sse)
+#   --mcp-model NAME  Model/profile for §14 (repeatable; default: "default Chat")
 # =============================================================================
 
 set -euo pipefail
@@ -48,6 +59,12 @@ FAST=0
 USE_COLOR=1
 FILTER_PROFILES=()
 RUN_SECTIONS=()  # empty = all; populated by --section N
+ORIG_ARGS=("$@")
+VISION_FILTER=()  # empty = all vision profiles; populated by --vision-profile
+LOG_FILE=""
+NO_LOG=0
+MCP_URL="http://localhost:8000/sse"
+MCP_MODELS=()  # empty = default list (see §14)
 
 # --- Argument parsing ---------------------------------------------------------
 while [[ $# -gt 0 ]]; do
@@ -58,6 +75,11 @@ while [[ $# -gt 0 ]]; do
     --no-color)   USE_COLOR=0; shift ;;
     --timeout)    TIMEOUT="$2"; shift 2 ;;
     --base-url)   BASE_URL="$2"; shift 2 ;;
+    --log)        LOG_FILE="$2"; shift 2 ;;
+    --vision-profile) VISION_FILTER+=("$2"); shift 2 ;;
+    --no-log)     NO_LOG=1; shift ;;
+    --mcp-url)    MCP_URL="$2"; shift 2 ;;
+    --mcp-model)  MCP_MODELS+=("$2"); shift 2 ;;
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
 done
@@ -77,6 +99,49 @@ else
   RED=''; GREEN=''; YELLOW=''; CYAN=''; BOLD=''; NC=''
 fi
 
+# --- Log file -----------------------------------------------------------------
+# Everything printed to stdout/stderr is mirrored to $LOG_FILE with ANSI colors
+# stripped, so the run can be read afterwards (e.g. by Claude) without a terminal.
+# Lines starting with \001 are "log-only" (full fail details, timestamps,
+# server diagnostics): they go to the file but not to the terminal.
+_logonly() { :; }
+if [[ $NO_LOG -eq 0 ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  LOG_DIR="${REGRESSION_LOG_DIR:-$SCRIPT_DIR/../logs/regression}"
+  if [[ -z "$LOG_FILE" ]]; then
+    mkdir -p "$LOG_DIR"
+    LOG_FILE="$LOG_DIR/regression_$(date +%Y%m%d_%H%M%S).log"
+  else
+    mkdir -p "$(dirname "$LOG_FILE")"
+  fi
+  : > "$LOG_FILE"
+  LOG_FILE="$(cd "$(dirname "$LOG_FILE")" && pwd)/$(basename "$LOG_FILE")"
+  if [[ -d "$LOG_DIR" ]]; then ln -sfn "$LOG_FILE" "$LOG_DIR/latest.log" 2>/dev/null || true; fi
+  exec > >(awk -v f="$LOG_FILE" '
+    {
+      line = $0
+      gsub(/\033\[[0-9;]*m/, "", line)
+      if (substr($0, 1, 1) == "\001") {
+        print substr(line, 2) >> f; fflush(f)
+      } else {
+        print; fflush()
+        print line >> f; fflush(f)
+      }
+    }') 2>&1
+  _LOG_PID=$!
+  # Close the pipe and let awk drain before the script exits.
+  trap '_rc=$?; _logonly "# exit code: $_rc  ($(date "+%Y-%m-%d %H:%M:%S %z"))"; exec 1>&- 2>&-; wait "$_LOG_PID" 2>/dev/null || true' EXIT
+  _logonly() { printf '\001%s\n' "$*"; }
+
+  _logonly "# regression_test.sh log"
+  _logonly "# started : $(date '+%Y-%m-%d %H:%M:%S %z')"
+  _logonly "# args    : ${ORIG_ARGS[*]:-(none)}"
+  _logonly "# base_url: $BASE_URL  timeout: ${TIMEOUT}s  slow_timeout: ${SLOW_TIMEOUT}s"
+  _logonly "# git     : $(git -C "$SCRIPT_DIR" log -1 --format='%h %s' 2>/dev/null || echo n/a) [$(git -C "$SCRIPT_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo n/a)]"
+  _logonly "# markers : ✓=PASS ✗=FAIL ⊘=SKIP ; '[FAIL-DETAIL]' lines hold untruncated error text"
+  echo "  Log file: $LOG_FILE"
+fi
+
 # --- Counters -----------------------------------------------------------------
 PASS=0; FAIL=0; SKIP=0
 FAILED_TESTS=()
@@ -93,7 +158,7 @@ done
 # Helper functions
 # =============================================================================
 
-section() { echo -e "\n${BOLD}${CYAN}══ $1 ══${NC}"; }
+section() { echo -e "\n${BOLD}${CYAN}══ $1 ══${NC}"; _logonly "[$(date +%H:%M:%S)] section start"; }
 
 # Returns SLOW_TIMEOUT if $1 is in SLOW_PROFILES, otherwise TIMEOUT
 _profile_timeout() {
@@ -109,10 +174,11 @@ fail()  {
   local name="$1" detail="${2:-}"
   echo -e "  ${RED}✗${NC}  $name"
   [[ -n "$detail" ]] && echo -e "      ${RED}↳ ${detail:0:200}${NC}"
+  [[ -n "$detail" ]] && _logonly "      [FAIL-DETAIL $(date +%H:%M:%S)] ${detail//$'\n'/\\n}"
   FAIL=$(( FAIL + 1 ))
   FAILED_TESTS+=("$name")
 }
-skip()  { echo -e "  ${YELLOW}⊘${NC}  $1${2:+: $2}"; SKIP=$(( SKIP + 1 )); }
+skip()  { echo -e "  ${YELLOW}⊘${NC}  $1${2:+: $2}"; _logonly "      [SKIP $(date +%H:%M:%S)]"; SKIP=$(( SKIP + 1 )); }
 # Returns 0 if $1 is an mmproj/vision profile (tested in §13 with dedicated image input).
 # "default Vision" is the gemma-4 E2B mmproj profile substituted for the heavy E4B ones.
 _is_mmproj() { echo "$1" | grep -qiE "mmproj|default vision"; }
@@ -995,6 +1061,19 @@ PYEOF
     fi
   done
 
+  if [[ ${#VISION_FILTER[@]} -gt 0 ]]; then
+    # --vision-profile: test exactly these names (need not be in AVAILABLE_PROFILES,
+    # e.g. "default Vision" when no E4B substitution happened)
+    VISION_PROFILES=()
+    for _vp in "${VISION_FILTER[@]}"; do
+      if echo "$TAGS_RESP" | jq -e --arg p "$_vp" '.models[]|select(.name==$p)' >/dev/null 2>&1; then
+        VISION_PROFILES+=("$_vp")
+      else
+        skip "Vision profile not in /api/tags" "$_vp"
+      fi
+    done
+  fi
+
   if [[ ${#VISION_PROFILES[@]} -eq 0 ]]; then
     skip "No mmproj profiles found" "Profile name must contain 'mmproj' (or be 'default Vision') to enable vision tests"
   else
@@ -1108,6 +1187,222 @@ fi  # end if TEST_IMAGE found
 fi  # _section_enabled 13
 
 # =============================================================================
+# 14. MCP / Tool calling
+#     The MCP server (--mcp-url, SSE transport) is exercised directly, then each
+#     --mcp-model must turn a "what time is it" request into a parsed get_time
+#     tool call (OpenAI non-stream + stream, Ollama /api/chat), and the full
+#     round trip (tool call → MCP tools/call → role=tool result → final answer)
+#     must produce a plain answer that uses the tool result.
+#     Regression guard for: v1.1.0 PEG parser matching special tokens by id —
+#     text-only parse input left Qwen <tool_call>/<function=…> markup in content.
+# =============================================================================
+if _section_enabled 14; then
+section "14. MCP / Tool Calling  ($MCP_URL)"
+
+MCP_SSE_FILE=""; MCP_SSE_PID=""; MCP_POST_URL=""
+_mcp_close() {
+  # set -e: `wait` on the killed curl returns 143 — must not abort the run
+  if [[ -n "$MCP_SSE_PID" ]]; then
+    kill "$MCP_SSE_PID" 2>/dev/null || true
+    wait "$MCP_SSE_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$MCP_SSE_FILE" ]]; then rm -f "$MCP_SSE_FILE"; fi
+  MCP_SSE_PID=""; MCP_SSE_FILE=""
+  return 0
+}
+# Open the SSE stream and resolve the message endpoint (the "endpoint" event).
+_mcp_open() {
+  MCP_SSE_FILE=$(mktemp)
+  curl -sN --max-time 3600 -H "Accept: text/event-stream" "$MCP_URL" > "$MCP_SSE_FILE" 2>/dev/null &
+  MCP_SSE_PID=$!
+  local i ep=""
+  for i in $(seq 1 50); do
+    ep=$(awk '/^event: *endpoint/{f=1;next} f&&/^data:/{sub(/^data: */,"");print;exit}' "$MCP_SSE_FILE")
+    [[ -n "$ep" ]] && break
+    sleep 0.2
+  done
+  [[ -z "$ep" ]] && return 1
+  if [[ "$ep" =~ ^https?:// ]]; then MCP_POST_URL="$ep"
+  else MCP_POST_URL="$(echo "$MCP_URL" | sed -E 's#^(https?://[^/]+).*#\1#')$ep"; fi
+}
+# _mcp_rpc ID METHOD PARAMS_JSON → prints the JSON-RPC response object (empty on timeout)
+_mcp_rpc() {
+  local id="$1" method="$2" params="$3" body i r
+  body=$(curl -s --max-time 20 -H "Content-Type: application/json" \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}" "$MCP_POST_URL")
+  # Streamable-HTTP style servers answer in the POST body; SSE servers answer on the stream.
+  r=$(echo "$body" | jq -c --argjson id "$id" 'select(type=="object" and .id==$id)' 2>/dev/null)
+  if [[ -z "$r" ]]; then
+    for i in $(seq 1 100); do
+      r=$(sed -n 's/^data: *//p' "$MCP_SSE_FILE" \
+        | jq -cR --argjson id "$id" 'fromjson? | select(type=="object" and .id==$id)' 2>/dev/null | head -1)
+      [[ -n "$r" ]] && break
+      sleep 0.2
+    done
+  fi
+  echo "$r"
+}
+_mcp_notify() {
+  curl -s --max-time 10 -H "Content-Type: application/json" \
+    -d "{\"jsonrpc\":\"2.0\",\"method\":\"$1\"}" "$MCP_POST_URL" >/dev/null || true
+}
+# Raw tool-call markup that must never reach message.content once parsed
+_has_raw_toolcall_markup() { grep -qE '<tool_call>|</tool_call>|<function=|<\|tool_call>|<tool_call\|>'; }
+
+MCP_OK=0
+if _mcp_open; then
+  pass "MCP SSE endpoint event received → $MCP_POST_URL"
+  _r=$(_mcp_rpc 1 initialize '{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"regression_test","version":"1"}}')
+  _pv=$(echo "$_r" | jq -r '.result.protocolVersion // empty' 2>/dev/null)
+  if [[ -n "$_pv" ]]; then
+    pass "MCP initialize (protocolVersion=$_pv, server=$(echo "$_r" | jq -r '.result.serverInfo.name // "?"'))"
+    _mcp_notify notifications/initialized
+    _r=$(_mcp_rpc 2 tools/list '{}')
+    if echo "$_r" | jq -e '.result.tools[]|select(.name=="get_time")' >/dev/null 2>&1; then
+      pass "MCP tools/list contains get_time ($(echo "$_r" | jq -r '[.result.tools[].name]|join(",")'))"
+      # OpenAI tool definition built from the MCP schema, exactly like the WebUI does
+      MCP_TOOLS=$(echo "$_r" | jq -c '[.result.tools[]|select(.name=="get_time")
+        |{type:"function",function:{name:.name,description:(.description//""),parameters:(.inputSchema//{type:"object",properties:{}})}}]')
+      MCP_OK=1
+    else
+      fail "MCP tools/list should contain get_time" "${_r:0:300}"
+    fi
+    if [[ $MCP_OK -eq 1 ]]; then
+      _r=$(_mcp_rpc 3 tools/call '{"name":"get_time","arguments":{"format":"iso"}}')
+      _t=$(echo "$_r" | jq -r '[.result.content[]?|select(.type=="text")|.text]|join("")' 2>/dev/null)
+      _ts=$(date -d "$_t" +%s 2>/dev/null || echo "")
+      if [[ -n "$_ts" && $(( ${_ts} - $(date +%s) )) -lt 600 && $(( $(date +%s) - ${_ts} )) -lt 600 ]]; then
+        pass "MCP tools/call get_time → $_t (within 10 min of local clock)"
+      else
+        fail "MCP tools/call get_time should return the current ISO time" "${_r:0:300}"
+      fi
+    fi
+  else
+    fail "MCP initialize" "${_r:-no response on SSE stream}"
+  fi
+else
+  skip "MCP server not reachable at $MCP_URL" "start the MCP server (or pass --mcp-url) — §14 tool tests skipped"
+fi
+
+if [[ $MCP_OK -eq 1 ]]; then
+  # "default Chat" (Qwen3.5) is bundled on every install. The gemma profiles are not defaults:
+  # "default" (Gemma-3 template) never renders tools, and the gemma-4 profiles on the test
+  # device answer without calling the tool — add them with --mcp-model to probe anyway.
+  [[ ${#MCP_MODELS[@]} -eq 0 ]] && MCP_MODELS=("default Chat")
+  MCP_PROMPT="get_time ツールを使って現在の日時を調べ、日本語で答えてください。"
+  for _m in "${MCP_MODELS[@]}"; do
+    if ! echo "$TAGS_RESP" | jq -e --arg p "$_m" '.models[]|select(.name==$p)' >/dev/null 2>&1; then
+      skip "MCP model not in /api/tags" "$_m"; continue
+    fi
+    echo -e "  ${BOLD}[$_m]${NC}"
+    await_server_ready "$_m"
+
+    # --- OpenAI non-streaming: tool call must be parsed into message.tool_calls -------------
+    _req=$(jq -nc --arg m "$_m" --arg u "$MCP_PROMPT" --argjson t "$MCP_TOOLS" \
+      '{model:$m,stream:false,temperature:0,max_tokens:1024,messages:[{role:"user",content:$u}],tools:$t}')
+    _r=$(_post /v1/chat/completions "$_req")
+    _name=$(echo "$_r" | jq -r '.choices[0].message.tool_calls[0].function.name // empty' 2>/dev/null)
+    _fr=$(echo "$_r" | jq -r '.choices[0].finish_reason // empty' 2>/dev/null)
+    _content=$(echo "$_r" | jq -r '.choices[0].message.content // ""' 2>/dev/null)
+    _reason=$(echo "$_r" | jq -r '.choices[0].message.reasoning_content // ""' 2>/dev/null)
+    if [[ "$_name" == "get_time" && "$_fr" == "tool_calls" ]]; then
+      pass "[$_m] /v1/chat/completions → tool_calls[0]=get_time, finish_reason=tool_calls"
+    else
+      fail "[$_m] /v1/chat/completions should return a parsed get_time tool call" \
+        "name='$_name' finish='$_fr' content=${_content:0:200} reasoning=${_reason:0:200}"
+    fi
+    if printf '%s%s' "$_content" "$_reason" | _has_raw_toolcall_markup; then
+      fail "[$_m] raw tool-call markup leaked into content/reasoning_content" "${_content:0:200} | ${_reason:0:200}"
+    else
+      pass "[$_m] no raw tool-call markup in content/reasoning_content"
+    fi
+
+    # --- Round trip: execute the call on the MCP server, feed the result back ----------------
+    if [[ "$_name" == "get_time" ]]; then
+      _tc=$(echo "$_r" | jq -c '.choices[0].message.tool_calls[0]')
+      _tcid=$(echo "$_tc" | jq -r '.id // "call_0"')
+      _args=$(echo "$_tc" | jq -c '.function.arguments | (if type=="string" then (fromjson? // {}) else . end) // {}')
+      if echo "$_args" | jq -e 'type=="object"' >/dev/null 2>&1; then
+        pass "[$_m] tool_call arguments are a JSON object ($_args)"
+      else
+        fail "[$_m] tool_call arguments should be a JSON object" "$_tc"; _args='{}'
+      fi
+      _id=$(( 100 + RANDOM % 800 ))
+      _mr=$(_mcp_rpc "$_id" tools/call "$(jq -nc --argjson a "$_args" '{name:"get_time",arguments:$a}')")
+      _tt=$(echo "$_mr" | jq -r '[.result.content[]?|select(.type=="text")|.text]|join("")' 2>/dev/null)
+      if [[ -n "$_tt" ]] && ! echo "$_mr" | jq -e '.result.isError==true' >/dev/null 2>&1; then
+        pass "[$_m] MCP tools/call with model arguments → $_tt"
+        _req2=$(jq -nc --arg m "$_m" --arg u "$MCP_PROMPT" --argjson t "$MCP_TOOLS" \
+          --argjson tc "$_tc" --arg id "$_tcid" --arg res "$_tt" \
+          '{model:$m,stream:false,temperature:0,max_tokens:1024,tools:$t,messages:[
+             {role:"user",content:$u},
+             {role:"assistant",content:"",tool_calls:[($tc + {id:$id})]},
+             {role:"tool",tool_call_id:$id,name:"get_time",content:$res}]}')
+        _r2=$(_post /v1/chat/completions "$_req2")
+        _c2=$(echo "$_r2" | jq -r '.choices[0].message.content // ""' 2>/dev/null)
+        _n2=$(echo "$_r2" | jq -r '.choices[0].message.tool_calls | length // 0' 2>/dev/null)
+        # The answer must use the tool result: the year, or the hour (UTC or local) as "H時"/"H:".
+        _ok=0
+        if [[ -n "$_c2" ]]; then
+          _ts=$(date -d "$_tt" +%s 2>/dev/null || echo "")
+          _cands=("$(echo "$_tt" | grep -oE '[0-9]{4}' | head -1)")
+          if [[ -n "$_ts" ]]; then
+            for _h in $(date -u -d "@$_ts" +%-H) $(date -d "@$_ts" +%-H) $(TZ=Asia/Tokyo date -d "@$_ts" +%-H); do
+              _cands+=("${_h}時" "${_h}:" "$(printf '%02d' "$_h"):")
+            done
+          fi
+          for _cd in "${_cands[@]}"; do [[ -n "$_cd" && "$_c2" == *"$_cd"* ]] && _ok=1 && break; done
+        fi
+        if [[ $_ok -eq 1 && "${_n2:-0}" == "0" ]] && ! printf '%s' "$_c2" | _has_raw_toolcall_markup; then
+          pass "[$_m] round trip: final answer uses the tool result (${_c2:0:80}…)"
+        else
+          fail "[$_m] round trip: final answer should use the MCP time result ($_tt)" \
+            "tool_calls=$_n2 content=${_c2:0:300} raw=${_r2:0:200}"
+        fi
+      else
+        fail "[$_m] MCP tools/call with model arguments failed" "args=$_args resp=${_mr:0:300}"
+      fi
+    else
+      skip "[$_m] round trip" "no tool call to execute"
+    fi
+
+    # --- OpenAI streaming (the WebUI path): tool_calls must arrive as deltas -----------------
+    _req=$(jq -nc --arg m "$_m" --arg u "$MCP_PROMPT" --argjson t "$MCP_TOOLS" \
+      '{model:$m,stream:true,temperature:0,max_tokens:1024,messages:[{role:"user",content:$u}],tools:$t}')
+    _s=$(curl -sN --max-time "$TIMEOUT" -H "Content-Type: application/json" -d "$_req" "$BASE_URL/v1/chat/completions")
+    _sname=$(echo "$_s" | sed -n 's/^data: *//p' | grep -v '^\[DONE\]' \
+      | jq -rR 'fromjson? | .choices[0].delta.tool_calls[]?.function.name // empty' 2>/dev/null | head -1)
+    _scontent=$(echo "$_s" | sed -n 's/^data: *//p' | grep -v '^\[DONE\]' \
+      | jq -rj -R 'fromjson? | .choices[0].delta | ((.content // "") + (.reasoning_content // ""))' 2>/dev/null)
+    if [[ "$_sname" == "get_time" ]]; then
+      pass "[$_m] /v1/chat/completions stream → delta.tool_calls get_time"
+    else
+      fail "[$_m] /v1/chat/completions stream should emit a get_time tool call delta" \
+        "content=${_scontent:0:200} raw=${_s:0:200}"
+    fi
+    if printf '%s' "$_scontent" | _has_raw_toolcall_markup; then
+      fail "[$_m] stream: raw tool-call markup leaked into deltas" "${_scontent:0:200}"
+    fi
+
+    # --- Ollama /api/chat ----------------------------------------------------------------------
+    _req=$(jq -nc --arg m "$_m" --arg u "$MCP_PROMPT" --argjson t "$MCP_TOOLS" \
+      '{model:$m,stream:false,options:{temperature:0,num_predict:1024},messages:[{role:"user",content:$u}],tools:$t}')
+    _r=$(_post /api/chat "$_req")
+    _oname=$(echo "$_r" | jq -r '.message.tool_calls[0].function.name // empty' 2>/dev/null)
+    _oargs=$(echo "$_r" | jq -r '.message.tool_calls[0].function.arguments | type' 2>/dev/null)
+    if [[ "$_oname" == "get_time" && "$_oargs" == "object" ]]; then
+      pass "[$_m] /api/chat → message.tool_calls[0]=get_time (arguments object)"
+    else
+      fail "[$_m] /api/chat should return a parsed get_time tool call" \
+        "name='$_oname' argsType='$_oargs' content=$(echo "$_r" | jq -r '.message.content // .error // ""' 2>/dev/null | head -c 200)"
+    fi
+  done
+fi
+_mcp_close
+
+fi  # _section_enabled 14
+
+# =============================================================================
 # Summary
 # =============================================================================
 TOTAL=$((PASS + FAIL + SKIP))
@@ -1127,6 +1422,20 @@ if [[ ${#FAILED_TESTS[@]} -gt 0 ]]; then
     echo -e "  ${RED}•${NC} $t"
   done
 fi
+
+# On failure, attach the tail of the app's own diagnostics to the log (log only)
+# so the failures can be correlated with server-side errors/crashes.
+if [[ -n "$LOG_FILE" && $FAIL -gt 0 ]]; then
+  for _df in process ollama state; do
+    _logonly ""
+    _logonly "──── server diagnostics: file=$_df (tail 32KB) ────"
+    curl -s --max-time 20 "$BASE_URL/api/diagnostics?file=$_df&tail=32768" 2>/dev/null \
+      | tr -d '\001' | sed 's/^/\x01/' || _logonly "(unavailable)"
+  done
+fi
+
+_logonly "# finished: $(date '+%Y-%m-%d %H:%M:%S %z')  total=$TOTAL pass=$PASS fail=$FAIL skip=$SKIP"
+[[ -n "$LOG_FILE" ]] && echo "  Log file: $LOG_FILE"
 
 echo ""
 if [[ $FAIL -eq 0 ]]; then

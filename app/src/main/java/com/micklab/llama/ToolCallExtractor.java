@@ -36,7 +36,116 @@ class ToolCallExtractor {
     private static final Pattern TOOL_CALL_PATTERN = 
         Pattern.compile("<\\|tool_call>call:([a-zA-Z_][a-zA-Z0-9_]*)\\{([\\s\\S]*?)\\}(?:<tool_call\\|>|<\\|tool_call\\|>)");
     
+    /**
+     * Qwen3.5 / Qwen3-Coder XML format (the {@code <tool_call>} wrapper is optional because
+     * control-token pieces may be dropped by detokenization):
+     * <pre>
+     * &lt;tool_call&gt;
+     * &lt;function=get_time&gt;
+     * &lt;parameter=format&gt;
+     * iso
+     * &lt;/parameter&gt;
+     * &lt;/function&gt;
+     * &lt;/tool_call&gt;
+     * </pre>
+     */
+    private static final Pattern XML_FUNCTION_PATTERN =
+        Pattern.compile("(?:<tool_call>\\s*)?<function=([a-zA-Z_][a-zA-Z0-9_.\\-]*)>([\\s\\S]*?)</function>(?:\\s*</tool_call>)?");
+    private static final Pattern XML_PARAMETER_PATTERN =
+        Pattern.compile("<parameter=([^>\\s]+)>\\n?([\\s\\S]*?)\\n?</parameter>");
+
+    /** Hermes / Qwen2.5 / Qwen3 JSON format: {@code <tool_call>{"name":..,"arguments":{..}}</tool_call>}. */
+    private static final Pattern HERMES_JSON_PATTERN =
+        Pattern.compile("<tool_call>\\s*(\\{[\\s\\S]*?\\})\\s*</tool_call>");
+
     private ToolCallExtractor() {
+    }
+
+    /**
+     * Removes recognised tool-call markup (all supported formats) from {@code content}, so the
+     * visible assistant text does not repeat the raw call.
+     */
+    static String stripToolCallMarkup(String content) {
+        if (content == null || content.isEmpty()) {
+            return content;
+        }
+        String stripped = TOOL_CALL_PATTERN.matcher(content).replaceAll("");
+        stripped = XML_FUNCTION_PATTERN.matcher(stripped).replaceAll("");
+        stripped = HERMES_JSON_PATTERN.matcher(stripped).replaceAll("");
+        return stripped.trim();
+    }
+
+    private static JSONObject newToolCall(String name, String argumentsJson) throws JSONException {
+        JSONObject toolCall = new JSONObject();
+        toolCall.put("type", "function");
+        JSONObject function = new JSONObject();
+        function.put("name", name);
+        function.put("arguments", argumentsJson);
+        toolCall.put("function", function);
+        return toolCall;
+    }
+
+    /** XML parameter values are raw text; keep numbers/booleans/objects typed, else a string. */
+    private static Object coerceXmlValue(String raw) {
+        String v = raw.trim();
+        if (v.isEmpty()) {
+            return v;
+        }
+        char c = v.charAt(0);
+        if (c == '{' || c == '[' || c == '-' || Character.isDigit(c)
+                || "true".equals(v) || "false".equals(v) || "null".equals(v)) {
+            try {
+                Object parsed = new org.json.JSONTokener(v).nextValue();
+                if (parsed != null) {
+                    return parsed;
+                }
+            } catch (JSONException ignored) {
+                // fall through to string
+            }
+        }
+        return v;
+    }
+
+    private static void extractXmlToolCalls(String content, List<JSONObject> out) {
+        Matcher m = XML_FUNCTION_PATTERN.matcher(content);
+        while (m.find()) {
+            String name = m.group(1);
+            try {
+                JSONObject args = new JSONObject();
+                Matcher pm = XML_PARAMETER_PATTERN.matcher(m.group(2));
+                while (pm.find()) {
+                    args.put(pm.group(1), coerceXmlValue(pm.group(2)));
+                }
+                if (DEBUG) {
+                    Log.d(TAG, "Extracted XML tool call: name=" + name + ", args=" + args);
+                }
+                out.add(newToolCall(name, args.toString()));
+            } catch (JSONException e) {
+                Log.w(TAG, "Failed to build XML tool call for: " + name, e);
+            }
+        }
+    }
+
+    private static void extractHermesToolCalls(String content, List<JSONObject> out) {
+        Matcher m = HERMES_JSON_PATTERN.matcher(content);
+        while (m.find()) {
+            try {
+                JSONObject obj = new JSONObject(m.group(1));
+                String name = obj.optString("name", "");
+                if (name.isEmpty()) {
+                    continue;
+                }
+                Object args = obj.opt("arguments");
+                if (args == null) {
+                    args = obj.opt("parameters");
+                }
+                String argsJson = args == null ? "{}"
+                        : (args instanceof String ? (String) args : args.toString());
+                out.add(newToolCall(name, argsJson));
+            } catch (JSONException e) {
+                Log.w(TAG, "Failed to parse Hermes tool call: " + m.group(1), e);
+            }
+        }
     }
     
     /**
@@ -93,6 +202,13 @@ class ToolCallExtractor {
             }
         }
         
+        if (toolCalls.isEmpty()) {
+            extractXmlToolCalls(content, toolCalls);
+        }
+        if (toolCalls.isEmpty()) {
+            extractHermesToolCalls(content, toolCalls);
+        }
+
         if (DEBUG && !toolCalls.isEmpty()) {
             Log.d(TAG, "Extracted " + toolCalls.size() + " tool calls");
         }

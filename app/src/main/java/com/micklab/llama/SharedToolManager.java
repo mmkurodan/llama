@@ -71,6 +71,7 @@ final class SharedToolManager {
                 throw new IOExceptionWrappedException(error);
             }
             JSONArray toolCalls = json.optJSONArray("tool_calls");
+            boolean extractedFromText = false;
             
             // If no direct tool_calls field, try to extract from thinking content
             if ((toolCalls == null || toolCalls.length() == 0)) {
@@ -85,6 +86,9 @@ final class SharedToolManager {
                 
                 if (extractedCalls != null) {
                     toolCalls = extractedCalls;
+                    extractedFromText = true;
+                    Log.w(TAG, "Native parser returned no tool_calls; recovered "
+                            + extractedCalls.length() + " from raw text");
                 }
             }
             
@@ -101,12 +105,25 @@ final class SharedToolManager {
             } else {
                 content = PromptTemplateManager.stripBlankThinkingBlocks(content);
             }
+            if (extractedFromText) {
+                // The raw call markup must not leak into the visible answer / reasoning.
+                content = ToolCallExtractor.stripToolCallMarkup(content);
+                if (reasoningContentFinal != null) {
+                    reasoningContentFinal = ToolCallExtractor.stripToolCallMarkup(reasoningContentFinal);
+                    if (reasoningContentFinal.isEmpty()) {
+                        reasoningContentFinal = null;
+                    }
+                }
+            }
 
             return new ChatResult(
                     content,
                     reasoningContentFinal,
                     toolCalls,
-                    json.optString("finish_reason", toolCalls != null && toolCalls.length() > 0 ? "tool_calls" : "stop")
+                    // Native reports "stop" when its parser missed the calls we recovered from text.
+                    extractedFromText
+                            ? "tool_calls"
+                            : json.optString("finish_reason", toolCalls != null && toolCalls.length() > 0 ? "tool_calls" : "stop")
             );
         }
     }

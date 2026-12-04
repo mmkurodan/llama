@@ -7368,6 +7368,34 @@ public class OllamaApiServer {
         outputStream.flush();
     }
 
+    /**
+     * Ollama's /api/chat returns {@code function.arguments} as a JSON object, while the native
+     * parser / ToolCallExtractor produce OpenAI-style calls whose arguments are a JSON string.
+     */
+    private static JSONArray toOllamaToolCalls(JSONArray openAiToolCalls) throws JSONException {
+        JSONArray out = new JSONArray();
+        for (int i = 0; i < openAiToolCalls.length(); i++) {
+            JSONObject call = openAiToolCalls.optJSONObject(i);
+            if (call == null) {
+                continue;
+            }
+            JSONObject fn = call.optJSONObject("function");
+            JSONObject function = new JSONObject();
+            function.put("name", fn != null ? fn.optString("name", "") : "");
+            Object args = fn != null ? fn.opt("arguments") : null;
+            function.put("arguments", args instanceof JSONObject
+                    ? args
+                    : parseJsonObjectOrEmpty(args != null && args != JSONObject.NULL ? args.toString() : "{}"));
+            JSONObject converted = new JSONObject();
+            if (call.has("id")) {
+                converted.put("id", call.get("id"));
+            }
+            converted.put("function", function);
+            out.put(converted);
+        }
+        return out;
+    }
+
     private JSONObject buildOllamaChatResponse(
             String model,
             SharedToolManager.ChatResult toolResult
@@ -7383,7 +7411,7 @@ public class OllamaApiServer {
             message.put("thinking", toolResult.reasoningContent);
         }
         if (toolResult.toolCalls != null && toolResult.toolCalls.length() > 0) {
-            message.put("tool_calls", toolResult.toolCalls);
+            message.put("tool_calls", toOllamaToolCalls(toolResult.toolCalls));
         }
 
         result.put("message", message);
