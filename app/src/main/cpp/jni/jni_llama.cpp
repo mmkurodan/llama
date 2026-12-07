@@ -4710,9 +4710,11 @@ static jstring generate_locked(
                        : llama_sampler_sample(smpl, g_ctx, -1);
             if (gsmpl) {
                 common_sampler_accept(gsmpl.get(), id, true);
-            } else {
-                llama_sampler_accept(smpl, id);
             }
+            // Manual chain: llama_sampler_sample() already accepts the token into the chain.
+            // A second llama_sampler_accept() fed every token twice: penalty/DRY histories were
+            // doubled, and the reasoning-budget sampler counted 2 per token and advanced its forced
+            // sequence by 2, skipping the end tag so thinking never closed (found 2026-12-07).
         }
         utf8_guard.accept(id);
         if (i == 0) {
