@@ -237,6 +237,14 @@ jobs:
           done
           exit $FAIL
 
+      # minSdk API-level gate: native_only skips assembleRelease (whose lintVitalRelease enforces
+      # the fatal NewApi rule from app/build.gradle), so run that lint pass here explicitly.
+      - name: Lint (NewApi vs minSdk)
+        if: inputs.native_only == true
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:lintVitalRelease --stacktrace
+
       - name: Upload native libs
         if: inputs.native_only == true
         uses: actions/upload-artifact@v4

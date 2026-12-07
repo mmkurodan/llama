@@ -34,6 +34,9 @@ public class LlamaApplication extends Application {
         DiagnosticsLogger.logEvent(this, "app", "Application created");
         DiagnosticsLogger.logMemorySnapshot(this, "app-start", "Application onCreate");
         new Thread(() -> {
+            // Several binder calls (package/usage/power managers): keep them off the main thread.
+            DiagnosticsLogger.logEvent(LlamaApplication.this, "env",
+                    "\n" + DiagnosticsLogger.buildEnvironmentReport(LlamaApplication.this));
             DiagnosticsLogger.logPreviousExitReasons(LlamaApplication.this);
             if (captureCrashDiagnostics) {
                 DiagnosticsLogger.captureRecentLogcat(LlamaApplication.this, "previous-crash");

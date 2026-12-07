@@ -1990,6 +1990,11 @@ public class MainActivity extends Activity {
             return;
         }
 
+        if ("ollama-log.txt".equals(suggestedFilename)) {
+            // Saved logs go to bug reports: start them with app version + device/OS/power state.
+            content = DiagnosticsLogger.buildEnvironmentReport(this) + "\n" + content;
+            suggestedFilename = "ollama-log-" + BuildConfig.VERSION_NAME + ".txt";
+        }
         pendingLogDownloadContent = content;
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);

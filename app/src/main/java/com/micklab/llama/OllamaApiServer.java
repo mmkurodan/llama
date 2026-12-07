@@ -10,6 +10,7 @@ import android.os.BatteryManager;
 import android.os.ParcelFileDescriptor;
 import android.content.res.AssetManager;
 import android.util.Base64;
+import android.os.SystemClock;
 import android.util.Log;
 
 import org.json.JSONArray;
@@ -52,6 +53,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Ollama-compatible API server that provides /api/* plus llama.cpp WebUI-compatible routes.
@@ -117,7 +119,7 @@ public class OllamaApiServer {
     private final ConfigurationManager configManager;
     private final ModelManager modelManager;
     
-    private ServerSocket serverSocket;
+    private volatile ServerSocket serverSocket;
     private ExecutorService executorService;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private static final Object TOKEN_COMPLETE = new Object();
@@ -772,7 +774,7 @@ public class OllamaApiServer {
                         int endIdx = text.indexOf(CLOSE_TAG);
                         if (endIdx >= 0) {
                             String inside = text.substring(0, endIdx);
-                            if (!inside.isBlank()) reasoningSink.accept(inside);
+                            if (!inside.trim().isEmpty()) reasoningSink.accept(inside);   // isBlank() is API 33
                             inThinkBlock = false;
                             int after = endIdx + CLOSE_TAG.length();
                             while (after < text.length()
@@ -1121,66 +1123,336 @@ public class OllamaApiServer {
             Log.w(TAG, "Server already running");
             return;
         }
-        
+
         // Bounded, cached-style pool: reuse idle threads but cap the maximum so a connection flood
         // cannot spawn unbounded threads (each of which may buffer a large request body) and OOM the
-        // app. CallerRunsPolicy applies natural backpressure — under extreme load the acceptor runs
-        // the handler inline instead of queueing without limit.
+        // app. When every handler thread is busy the connection is refused with 503 (see
+        // rejectSaturated) instead of being run on the acceptor: one silent connection on the
+        // acceptor (a browser preconnect, a LAN scanner, a client that vanished without FIN) could
+        // leave the whole server deaf.
         int maxHandlerThreads = Math.max(32, Runtime.getRuntime().availableProcessors() * 8);
-        // +1: the accept loop itself runs on this pool. When every handler thread is busy the
-        // connection is refused with 503 (see rejectSaturated) instead of being run on the
-        // acceptor: with CallerRunsPolicy one silent connection (a browser preconnect, a LAN
-        // scanner, a client that vanished without FIN) could block the acceptor and leave the
-        // whole server deaf.
         executorService = new ThreadPoolExecutor(
-                0, maxHandlerThreads + 1,
+                0, maxHandlerThreads,
                 60L, TimeUnit.SECONDS,
                 new SynchronousQueue<>(),
                 new ThreadPoolExecutor.AbortPolicy());
-        executorService.submit(() -> {
+        try {
+            serverSocket = bindServerSocket();
+        } catch (IOException e) {
+            Log.e(TAG, "Failed to start server", e);
+            DiagnosticsLogger.logEvent(context, "api-bind-failed", "port=" + port + ": " + e);
+            if (listener != null) {
+                listener.onServerError("Failed to start server: " + e.getMessage());
+            }
+            return;
+        }
+        running.set(true);
+        Log.i(TAG, "Llama API server started on port " + port + " (0.0.0.0)");
+        startAcceptor(serverSocket);
+        startHealthMonitor();
+        if (listener != null) {
+            listener.onServerStarted(port);
+        }
+    }
+
+    private ServerSocket bindServerSocket() throws IOException {
+        // Bind to 0.0.0.0 to accept external connections. SO_REUSEADDR so a self-heal rebind does not
+        // fail on sockets of the previous listener still in TIME_WAIT.
+        ServerSocket socket = new ServerSocket();
+        socket.setReuseAddress(true);
+        socket.bind(new java.net.InetSocketAddress(InetAddress.getByName("0.0.0.0"), port), 50);
+        return socket;
+    }
+
+    /** Guards serverSocket swaps between stop() and the health monitor's rebind. Never held while sleeping. */
+    private final Object listenerLock = new Object();
+
+    /** The thread blocked in accept(); kept so the health monitor can report its state. */
+    private volatile Thread acceptorThread;
+    private volatile long lastAcceptMs = 0L;
+    private final AtomicLong acceptedCount = new AtomicLong(0);
+
+    /**
+     * Run the accept loop on a dedicated thread (not the handler pool, and not via submit(): an
+     * exception escaping a submitted task is stored in its Future and silently dropped — the
+     * listening socket stays open, so the kernel keeps completing handshakes into the backlog
+     * that nobody accepts: requests hang forever, then once the backlog is full browsers report
+     * "connection timed out" while the app still shows the server as running).
+     */
+    private void startAcceptor(final ServerSocket socket) {
+        Thread t = new Thread(() -> acceptLoop(socket), "api-acceptor-" + port);
+        t.setDaemon(true);
+        acceptorThread = t;
+        t.start();
+    }
+
+    private void acceptLoop(ServerSocket socket) {
+        long lastErrorLogMs = 0L;
+        int consecutiveErrors = 0;
+        try {
+            while (running.get() && !socket.isClosed()) {
+                Socket clientSocket = null;
+                try {
+                    clientSocket = socket.accept();
+                    lastAcceptMs = System.currentTimeMillis();
+                    acceptedCount.incrementAndGet();
+                    consecutiveErrors = 0;
+                    // Bound how long a handler waits for the request line/headers/body. Without it,
+                    // every connection that never sends a request pinned a handler thread forever.
+                    // Only request parsing reads the socket, so streaming replies are unaffected.
+                    try {
+                        clientSocket.setSoTimeout(CLIENT_READ_TIMEOUT_MS);
+                    } catch (IOException e) {
+                        Log.w(TAG, "setSoTimeout failed", e);
+                    }
+                    activeConnections.add(clientSocket);
+                    final Socket accepted = clientSocket;
+                    try {
+                        executorService.execute(() -> handleClient(accepted));
+                    } catch (java.util.concurrent.RejectedExecutionException rejected) {
+                        rejectSaturated(accepted);
+                    }
+                } catch (Throwable t) {
+                    // Never let one connection end the loop. Covers IOException from accept()
+                    // (e.g. EMFILE: out of file descriptors) and Errors such as
+                    // OutOfMemoryError("pthread_create failed") when the pool starts a thread.
+                    if (!running.get() || socket.isClosed()) {
+                        break;
+                    }
+                    consecutiveErrors++;
+                    if (clientSocket != null) {
+                        activeConnections.remove(clientSocket);
+                        try {
+                            clientSocket.close();
+                        } catch (IOException ignored) {
+                        }
+                    }
+                    long now = System.currentTimeMillis();
+                    if (now - lastErrorLogMs > 60_000L) {
+                        lastErrorLogMs = now;
+                        Log.e(TAG, "Error in accept loop", t);
+                        try {
+                            DiagnosticsLogger.logEvent(context, "api-accept-error",
+                                    t.getClass().getSimpleName() + ": " + t.getMessage()
+                                            + "; consecutive=" + consecutiveErrors
+                                            + "; " + serverStateSummary());
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    // Back off so a persistent error (no fds, no memory) does not spin a core.
+                    try {
+                        Thread.sleep(Math.min(1000L, 50L * consecutiveErrors));
+                    } catch (InterruptedException ie) {
+                        break;
+                    }
+                }
+            }
+        } finally {
+            if (running.get() && serverSocket == socket) {
+                // Unexpected exit while the server should be up: say so instead of leaving a
+                // listening socket that nobody accepts on. The health monitor rebinds.
+                Log.e(TAG, "API acceptor exited unexpectedly");
+                try {
+                    DiagnosticsLogger.logEvent(context, "api-acceptor-exited", serverStateSummary());
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    /** One-line snapshot of the server's internals for diagnostics events. */
+    private String serverStateSummary() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("port=").append(port);
+        Thread acc = acceptorThread;
+        sb.append(" acceptor=").append(acc == null ? "none" : (acc.isAlive() ? acc.getState().name() : "DEAD"));
+        if (executorService instanceof ThreadPoolExecutor) {
+            ThreadPoolExecutor pool = (ThreadPoolExecutor) executorService;
+            sb.append(" pool=").append(pool.getActiveCount()).append('/').append(pool.getMaximumPoolSize());
+        }
+        sb.append(" open=").append(activeConnections.size());
+        sb.append(" accepted=").append(acceptedCount.get());
+        long last = lastAcceptMs;
+        sb.append(" lastAcceptAgo=").append(last == 0L ? "never" : ((System.currentTimeMillis() - last) / 1000L) + "s");
+        try {
+            String[] fds = new File("/proc/self/fd").list();
+            if (fds != null) {
+                sb.append(" fds=").append(fds.length);
+            }
+        } catch (Throwable ignored) {
+        }
+        sb.append(" threads=").append(Thread.activeCount());
+        return sb.toString();
+    }
+
+    // ---- Health monitor: self-probe over loopback + process-freeze detection ----
+
+    private static final long HEALTH_INTERVAL_MS = 15_000L;
+    private static final int PROBE_CONNECT_TIMEOUT_MS = 3_000;
+    private static final int PROBE_READ_TIMEOUT_MS = 5_000;
+    private volatile Thread healthThread;
+
+    private void startHealthMonitor() {
+        Thread t = new Thread(this::healthLoop, "api-health-" + port);
+        t.setDaemon(true);
+        healthThread = t;
+        t.start();
+    }
+
+    private void healthLoop() {
+        int failures = 0;
+        long lastUptime = SystemClock.uptimeMillis();
+        long lastElapsed = SystemClock.elapsedRealtime();
+        while (running.get() && Thread.currentThread() == healthThread) {
             try {
-                // Bind to 0.0.0.0 to accept external connections
-                serverSocket = new ServerSocket(port, 50, InetAddress.getByName("0.0.0.0"));
-                running.set(true);
-                Log.i(TAG, "Llama API server started on port " + port + " (0.0.0.0)");
-                
+                Thread.sleep(HEALTH_INTERVAL_MS);
+            } catch (InterruptedException e) {
+                return;
+            }
+            if (!running.get()) {
+                return;
+            }
+            // uptimeMillis stops in deep sleep, elapsedRealtime does not. If uptime advanced far
+            // beyond our sleep, the CPU was awake but this process did not run: it was frozen
+            // (cached-app freezer / OEM background restriction). Connections made meanwhile hang.
+            long nowUptime = SystemClock.uptimeMillis();
+            long nowElapsed = SystemClock.elapsedRealtime();
+            long uptimeGap = nowUptime - lastUptime;
+            long elapsedGap = nowElapsed - lastElapsed;
+            lastUptime = nowUptime;
+            lastElapsed = nowElapsed;
+            if (uptimeGap > HEALTH_INTERVAL_MS + 20_000L) {
+                String msg = "process did not run for ~" + ((uptimeGap - HEALTH_INTERVAL_MS) / 1000L)
+                        + "s while the CPU was awake (frozen by system/OEM?); wall gap="
+                        + (elapsedGap / 1000L) + "s";
+                Log.w(TAG, msg);
+                DiagnosticsLogger.logEvent(context, "api-process-frozen", msg);
+                failures = 0;
+                continue; // just thawed: give the acceptor a moment before probing
+            }
+
+            String probeError = probeSelf();
+            if (probeError == null) {
+                if (failures > 0) {
+                    DiagnosticsLogger.logEvent(context, "api-selfprobe-recovered",
+                            "after " + failures + " failure(s); " + serverStateSummary());
+                }
+                failures = 0;
+                continue;
+            }
+            failures++;
+            String state = serverStateSummary();
+            Log.w(TAG, "API self-probe failed (" + failures + "): " + probeError + "; " + state);
+            DiagnosticsLogger.logEvent(context, "api-selfprobe-failed",
+                    "#" + failures + " " + probeError + "; " + state + acceptorStack());
+            if (failures >= 2) {
+                rebindListener("self-probe failed " + failures + "x: " + probeError);
+                failures = 0;
+            }
+        }
+    }
+
+    private static final String SELF_PROBE_PATH = "/api/_selfprobe";
+
+    /** GET /api/_selfprobe over loopback. Returns null when the server answered (any status), else the error. */
+    private String probeSelf() {
+        try (Socket s = new Socket()) {
+            s.connect(new java.net.InetSocketAddress(InetAddress.getByName("127.0.0.1"), port),
+                    PROBE_CONNECT_TIMEOUT_MS);
+            s.setSoTimeout(PROBE_READ_TIMEOUT_MS);
+            OutputStream out = s.getOutputStream();
+            out.write(("GET " + SELF_PROBE_PATH + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+                    + "User-Agent: llama-selfprobe\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            BufferedReader r = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
+            String status = r.readLine();
+            if (status == null || !status.startsWith("HTTP/")) {
+                return "no HTTP status line (" + status + ")";
+            }
+            return null;
+        } catch (java.net.SocketTimeoutException e) {
+            return "timeout: " + e.getMessage();
+        } catch (Throwable t) {
+            return t.getClass().getSimpleName() + ": " + t.getMessage();
+        }
+    }
+
+    private String acceptorStack() {
+        Thread acc = acceptorThread;
+        if (acc == null || !acc.isAlive()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder("; acceptor stack:");
+        StackTraceElement[] st = acc.getStackTrace();
+        for (int i = 0; i < Math.min(8, st.length); i++) {
+            sb.append(" < ").append(st[i]);
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Self-heal: close the current listener (drops whatever is stuck in its backlog and unblocks
+     * the old acceptor), bind a fresh one and start a new acceptor. Handler threads and open
+     * client connections are left alone, so a running generation is not interrupted.
+     */
+    private void rebindListener(String reason) {
+        if (!running.get()) {
+            return;
+        }
+        Log.w(TAG, "Rebinding API listener: " + reason);
+        synchronized (listenerLock) {
+            ServerSocket old = serverSocket;
+            if (old != null) {
+                try {
+                    old.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        Thread oldAcceptor = acceptorThread;
+        if (oldAcceptor != null) {
+            oldAcceptor.interrupt();
+        }
+        if (executorService instanceof ThreadPoolExecutor && ((ThreadPoolExecutor) executorService).isShutdown()) {
+            int maxHandlerThreads = Math.max(32, Runtime.getRuntime().availableProcessors() * 8);
+            executorService = new ThreadPoolExecutor(0, maxHandlerThreads, 60L, TimeUnit.SECONDS,
+                    new SynchronousQueue<>(), new ThreadPoolExecutor.AbortPolicy());
+        }
+        IOException lastError = null;
+        for (int attempt = 0; attempt < 5 && running.get(); attempt++) {
+            try {
+                synchronized (listenerLock) {
+                    // stop() may have run while we slept: do not leave a listener bound behind it
+                    // (it would hold the port and make the next start() fail with EADDRINUSE).
+                    if (!running.get()) {
+                        return;
+                    }
+                    ServerSocket fresh = bindServerSocket();
+                    serverSocket = fresh;
+                    startAcceptor(fresh);
+                }
+                DiagnosticsLogger.logEvent(context, "api-listener-rebound", reason + "; " + serverStateSummary());
                 if (listener != null) {
                     listener.onServerStarted(port);
                 }
-                
-                while (running.get()) {
-                    try {
-                        Socket clientSocket = serverSocket.accept();
-                        // Bound how long a handler waits for the request line/headers/body. Without
-                        // it, every connection that never sends a request pinned a handler thread
-                        // forever; after ~64 of them the server stopped answering (reproduced).
-                        // Only request parsing reads the socket, so streaming replies are unaffected.
-                        try {
-                            clientSocket.setSoTimeout(CLIENT_READ_TIMEOUT_MS);
-                        } catch (IOException e) {
-                            Log.w(TAG, "setSoTimeout failed", e);
-                        }
-                        activeConnections.add(clientSocket);
-                        try {
-                            executorService.execute(() -> handleClient(clientSocket));
-                        } catch (java.util.concurrent.RejectedExecutionException rejected) {
-                            rejectSaturated(clientSocket);
-                        }
-                    } catch (IOException e) {
-                        if (running.get()) {
-                            Log.e(TAG, "Error accepting connection", e);
-                        }
-                    }
-                }
+                return;
             } catch (IOException e) {
-                Log.e(TAG, "Failed to start server", e);
-                if (listener != null) {
-                    listener.onServerError("Failed to start server: " + e.getMessage());
+                lastError = e;
+                try {
+                    Thread.sleep(1000L);
+                } catch (InterruptedException ie) {
+                    break;
                 }
             }
-        });
+        }
+        String msg = "API listener rebind failed: " + (lastError == null ? "stopped" : lastError.getMessage());
+        Log.e(TAG, msg);
+        DiagnosticsLogger.logEvent(context, "api-listener-rebind-failed", msg);
+        if (listener != null) {
+            listener.onServerError(msg);
+        }
     }
-    
+
     /** Read timeout for request line, headers and body (inactivity, per read). */
     private static final int CLIENT_READ_TIMEOUT_MS = 30_000;
     private final java.util.concurrent.atomic.AtomicLong lastSaturationLogMs =
@@ -1217,18 +1489,25 @@ public class OllamaApiServer {
 
     public void stop() {
         running.set(false);
+        Thread health = healthThread;
+        healthThread = null;
+        if (health != null) {
+            health.interrupt();
+        }
         
         // Close all active client connections
         disconnectAll();
         
-        if (serverSocket != null) {
-            try {
-                serverSocket.close();
-            } catch (IOException e) {
-                Log.e(TAG, "Error closing server socket", e);
+        synchronized (listenerLock) {
+            if (serverSocket != null) {
+                try {
+                    serverSocket.close();
+                } catch (IOException e) {
+                    Log.e(TAG, "Error closing server socket", e);
+                }
             }
         }
-        
+
         if (executorService != null) {
             executorService.shutdownNow();
         }
@@ -1290,6 +1569,18 @@ public class OllamaApiServer {
             }
             Map<String, String> queryParams = parseQueryParameters(query);
             
+            if (SELF_PROBE_PATH.equals(path)) {
+                // Health monitor's loopback probe: stay out of the request log / UI so it does not
+                // spam every 15 s. Drain the headers first: closing with unread input sends RST,
+                // which can discard the reply on the client side and fake a probe failure.
+                String h;
+                while ((h = reader.readLine()) != null && !h.isEmpty()) {
+                    // discard
+                }
+                sendJsonResponse(outputStream, 200, "{\"status\":\"ok\"}");
+                clientSocket.close();
+                return;
+            }
             if (!isEmbeddingPath(path)) {
                 Log.d(TAG, "Request: " + method + " " + path);
             }
@@ -1485,6 +1776,26 @@ public class OllamaApiServer {
             try {
                 clientSocket.close();
             } catch (IOException ignored) {}
+        } catch (Throwable t) {
+            // Errors (NoSuchMethodError from an API missing on an old Android, OutOfMemoryError on a
+            // huge body, StackOverflowError on a pathological JSON, ...) must fail this one request,
+            // not escape the pool thread: an uncaught Throwable kills the whole process and the
+            // loaded model with it (Play crash on Android 7-12, 2026.12.04.0654).
+            Log.e(TAG, "Fatal error handling client (request dropped, server kept alive)", t);
+            try {
+                DiagnosticsLogger.logEvent(context, "api-handler-error",
+                        t.getClass().getName() + ": " + t.getMessage()
+                                + (t.getStackTrace().length > 0 ? " at " + t.getStackTrace()[0] : ""));
+            } catch (Throwable ignored) {
+            }
+            try {
+                sendErrorResponse(clientSocket.getOutputStream(), 500, "Internal server error");
+            } catch (Throwable ignored) {
+                // response may already be partially written; just close
+            }
+            try {
+                clientSocket.close();
+            } catch (IOException ignored) {}
         } finally {
             activeConnections.remove(clientSocket);
         }
@@ -1504,12 +1815,22 @@ public class OllamaApiServer {
             int separator = pair.indexOf('=');
             String key = separator >= 0 ? pair.substring(0, separator) : pair;
             String value = separator >= 0 ? pair.substring(separator + 1) : "";
-            params.put(
-                    URLDecoder.decode(key, StandardCharsets.UTF_8),
-                    URLDecoder.decode(value, StandardCharsets.UTF_8)
-            );
+            params.put(decodeQueryComponent(key), decodeQueryComponent(value));
         }
         return params;
+    }
+
+    /**
+     * URL-decodes a query component. Must NOT use URLDecoder.decode(String, Charset): that
+     * overload is API 33+, and on Android 7-12 (minSdk 24) it throws NoSuchMethodError, which
+     * escapes catch(Exception) and kills the whole process (Play crash, 2026.12.04.0654).
+     */
+    private static String decodeQueryComponent(String raw) {
+        try {
+            return URLDecoder.decode(raw, "UTF-8");
+        } catch (java.io.UnsupportedEncodingException | IllegalArgumentException e) {
+            return raw;   // malformed %-escape: keep the raw text instead of failing the request
+        }
     }
 
     private boolean isWebUiPath(String path) {
@@ -1591,6 +1912,16 @@ public class OllamaApiServer {
      */
     private void handleDiagnostics(OutputStream outputStream, Map<String, String> queryParams) throws IOException {
         String which = queryParams.containsKey("file") ? queryParams.get("file") : "process";
+        // Every diagnostics response starts with the current environment report (app version,
+        // device, OS/OEM ROM, memory, power/background policy) so a pasted log is self-describing.
+        // file=env returns only the report; env=0 suppresses it.
+        String envReport = "0".equals(queryParams.get("env")) ? ""
+                : DiagnosticsLogger.buildEnvironmentReport(context) + "\n";
+        if ("env".equals(which)) {
+            sendBinaryResponse(outputStream, 200, "text/plain; charset=utf-8",
+                    envReport.getBytes(StandardCharsets.UTF_8));
+            return;
+        }
         File file;
         long defaultTail;
         if ("ollama".equals(which)) {
@@ -1617,7 +1948,11 @@ public class OllamaApiServer {
                 // fall back to the default tail
             }
         }
-        byte[] body = readFileTail(file, tail, 4L * 1024L * 1024L);
+        byte[] log = readFileTail(file, tail, 4L * 1024L * 1024L);
+        byte[] head = envReport.getBytes(StandardCharsets.UTF_8);
+        byte[] body = new byte[head.length + log.length];
+        System.arraycopy(head, 0, body, 0, head.length);
+        System.arraycopy(log, 0, body, head.length, log.length);
         sendBinaryResponse(outputStream, 200, "text/plain; charset=utf-8", body);
     }
 
@@ -2046,7 +2381,7 @@ public class OllamaApiServer {
                 String s = arr.optString(i, "").trim();
                 if (!s.isEmpty()) parts.add(s);
             }
-            order = String.join(";", parts);
+            order = android.text.TextUtils.join(";", parts);   // String.join is API 26 > minSdk 24
         }
         modelManager.getLlama().setSamplerOrder(order);
     }

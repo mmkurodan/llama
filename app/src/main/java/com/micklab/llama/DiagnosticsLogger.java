@@ -878,7 +878,7 @@ public final class DiagnosticsLogger {
 
     private static String buildHeader(String category) {
         String timestamp = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(new Date());
-        return timestamp + " pid=" + Process.myPid() + " [" + safe(category) + "]";
+        return timestamp + " pid=" + Process.myPid() + " " + VERSION_TAG + " [" + safe(category) + "]";
     }
 
     private static String safe(String value) {
@@ -908,5 +908,189 @@ public final class DiagnosticsLogger {
             return String.valueOf(valueKb);
         }
         return formatBytes(valueKb * 1024L);
+    }
+
+    // ---- Environment report (app version + device/OS/OEM/power state) ----
+
+    private static volatile String sOemPropsCache;
+
+    /** Short tag stamped on every log line so mixed-version logs (after an update) stay readable. */
+    private static final String VERSION_TAG = "v" + BuildConfig.VERSION_NAME;
+
+    /**
+     * Multi-line environment report for bug reports from testers: app version/install source,
+     * device + SoC, Android/OEM ROM version, memory, and the power/background-restriction state
+     * that decides whether the OS or the OEM may freeze or kill the server in the background.
+     * Never throws; each field is collected independently.
+     */
+    public static String buildEnvironmentReport(Context context) {
+        StringBuilder sb = new StringBuilder(2048);
+        sb.append("=== Environment ===\n");
+        // App
+        sb.append("app: ").append(BuildConfig.APPLICATION_ID)
+                .append(" version=").append(BuildConfig.VERSION_NAME)
+                .append(" code=").append(BuildConfig.VERSION_CODE)
+                .append(" type=").append(BuildConfig.BUILD_TYPE).append('\n');
+        if (context != null) {
+            try {
+                android.content.pm.PackageManager pm = context.getPackageManager();
+                android.content.pm.PackageInfo pi = pm.getPackageInfo(context.getPackageName(), 0);
+                SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US);
+                sb.append("install: installer=").append(installerOf(context))
+                        .append(" first=").append(f.format(new Date(pi.firstInstallTime)))
+                        .append(" updated=").append(f.format(new Date(pi.lastUpdateTime))).append('\n');
+            } catch (Throwable t) {
+                sb.append("install: ? (").append(t.getClass().getSimpleName()).append(")\n");
+            }
+        }
+        // Device
+        sb.append("device: ").append(Build.MANUFACTURER).append(" / ").append(Build.BRAND)
+                .append(" / ").append(Build.MODEL).append(" (").append(Build.DEVICE)
+                .append(", product=").append(Build.PRODUCT).append(")\n");
+        sb.append("soc: hardware=").append(Build.HARDWARE).append(" board=").append(Build.BOARD);
+        if (Build.VERSION.SDK_INT >= 31) {
+            sb.append(" soc=").append(Build.SOC_MANUFACTURER).append(' ').append(Build.SOC_MODEL);
+        }
+        sb.append(" abis=").append(android.text.TextUtils.join(",", Build.SUPPORTED_ABIS))
+                .append(" cores=").append(Runtime.getRuntime().availableProcessors()).append('\n');
+        // OS
+        sb.append("android: ").append(Build.VERSION.RELEASE).append(" (SDK ").append(Build.VERSION.SDK_INT).append(')');
+        if (Build.VERSION.SDK_INT >= 23) {
+            sb.append(" patch=").append(Build.VERSION.SECURITY_PATCH);
+        }
+        sb.append(" build=").append(Build.DISPLAY).append('\n');
+        sb.append("fingerprint: ").append(Build.FINGERPRINT).append('\n');
+        String oem = getOemRomProps();
+        if (!oem.isEmpty()) {
+            sb.append("oem-rom: ").append(oem).append('\n');
+        }
+        sb.append("locale: ").append(Locale.getDefault().toLanguageTag())
+                .append(" tz=").append(java.util.TimeZone.getDefault().getID()).append('\n');
+        if (context == null) {
+            return sb.toString();
+        }
+        // Memory
+        try {
+            ActivityManager am = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am != null) {
+                ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                am.getMemoryInfo(mi);
+                sb.append("memory: total=").append(formatBytes(mi.totalMem))
+                        .append(" avail=").append(formatBytes(mi.availMem))
+                        .append(" lowMemory=").append(mi.lowMemory)
+                        .append(" lowRamDevice=").append(am.isLowRamDevice())
+                        .append(" heapClass=").append(am.getMemoryClass()).append("MB")
+                        .append(" largeHeap=").append(am.getLargeMemoryClass()).append("MB\n");
+                if (Build.VERSION.SDK_INT >= 28) {
+                    sb.append("background: restricted=").append(am.isBackgroundRestricted());
+                } else {
+                    sb.append("background: restricted=n/a");
+                }
+            }
+        } catch (Throwable t) {
+            sb.append("memory: ? (").append(t.getClass().getSimpleName()).append(")\n");
+        }
+        // Power / background policy: what decides whether the server is frozen or killed.
+        try {
+            if (Build.VERSION.SDK_INT >= 28) {
+                android.app.usage.UsageStatsManager usm = (android.app.usage.UsageStatsManager)
+                        context.getSystemService(Context.USAGE_STATS_SERVICE);
+                if (usm != null) {
+                    sb.append(" standbyBucket=").append(standbyBucketName(usm.getAppStandbyBucket()));
+                }
+            }
+            android.os.PowerManager pm = (android.os.PowerManager) context.getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                if (Build.VERSION.SDK_INT >= 23) {
+                    sb.append(" batteryOptIgnored=").append(pm.isIgnoringBatteryOptimizations(context.getPackageName()))
+                            .append(" dozing=").append(pm.isDeviceIdleMode());
+                }
+                sb.append(" powerSave=").append(pm.isPowerSaveMode())
+                        .append(" interactive=").append(pm.isInteractive());
+            }
+            SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            sb.append(" keepAwake=").append(prefs.getBoolean("keep_awake", false))
+                    .append(" apiEnabled=").append(prefs.getBoolean("api_enabled", false))
+                    .append(" apiPort=").append(prefs.getInt("api_port", 11434))
+                    .append(" fgService=").append(OllamaForegroundService.isServiceRunning())
+                    .append('\n');
+        } catch (Throwable t) {
+            sb.append(" power: ? (").append(t.getClass().getSimpleName()).append(")\n");
+        }
+        sb.append("process: pid=").append(Process.myPid())
+                .append(" uptime=").append((android.os.SystemClock.elapsedRealtime() - Process.getStartElapsedRealtime()) / 1000L).append('s')
+                .append(" threads=").append(Thread.activeCount())
+                .append(" fds=").append(countOpenFileDescriptors()).append('\n');
+        sb.append("===================\n");
+        return sb.toString();
+    }
+
+    private static String installerOf(Context context) {
+        try {
+            android.content.pm.PackageManager pm = context.getPackageManager();
+            String installer;
+            if (Build.VERSION.SDK_INT >= 30) {
+                installer = pm.getInstallSourceInfo(context.getPackageName()).getInstallingPackageName();
+            } else {
+                installer = pm.getInstallerPackageName(context.getPackageName());
+            }
+            if (installer == null) {
+                return "sideload";
+            }
+            return "com.android.vending".equals(installer) ? "play" : installer;
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    private static String standbyBucketName(int bucket) {
+        switch (bucket) {
+            case 5: return "EXEMPTED";
+            case 10: return "ACTIVE";
+            case 20: return "WORKING_SET";
+            case 30: return "FREQUENT";
+            case 40: return "RARE";
+            case 45: return "RESTRICTED";
+            case 50: return "NEVER";
+            default: return String.valueOf(bucket);
+        }
+    }
+
+    /** OEM skin/version system properties (HyperOS/MIUI, One UI, ColorOS, OriginOS, …); cached. */
+    private static String getOemRomProps() {
+        String cached = sOemPropsCache;
+        if (cached != null) {
+            return cached;
+        }
+        String[] keys = {
+                "ro.mi.os.version.name", "ro.mi.os.version.incremental", "ro.miui.ui.version.name",
+                "ro.build.version.oneui", "ro.build.version.opporom", "ro.build.version.oplusrom",
+                "ro.oxygen.version", "ro.vivo.os.version", "ro.build.version.emui",
+                "ro.build.version.magic", "ro.build.nothing.version", "ro.product.marketname",
+                "ro.config.marketing_name"
+        };
+        StringBuilder sb = new StringBuilder();
+        for (String key : keys) {
+            String v = readSystemProperty(key);
+            if (v != null && !v.isEmpty()) {
+                if (sb.length() > 0) {
+                    sb.append(' ');
+                }
+                sb.append(key).append('=').append(v);
+            }
+        }
+        String result = sb.toString();
+        sOemPropsCache = result;
+        return result;
+    }
+
+    private static String readSystemProperty(String key) {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            Object v = sp.getMethod("get", String.class).invoke(null, key);
+            return v != null ? v.toString().trim() : null;
+        } catch (Throwable t) {
+            return null;
+        }
     }
 }
