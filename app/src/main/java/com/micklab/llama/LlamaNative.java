@@ -27,6 +27,8 @@ public class LlamaNative {
     public native void setDownloadCaBundlePath(String path);
     public native String init(String modelPath);
     public native String initWithMmproj(String modelPath, String mmprojPath, boolean enableAudio);
+    /** Last "[soft-load]" summary from the OpenCL backend ("" if every GPU kernel compiled). */
+    public native String getGpuKernelWarning();
 
     /**
      * Cheaply check (GGUF metadata only, without building the model) whether {@code mmprojPath}
@@ -71,13 +73,34 @@ public class LlamaNative {
 
     // Embedding generation: returns JSON {"embedding":[...]} or {"error":"..."}.
     // Mean-pools per-token hidden states for generative models; best with an embedding model.
+    // Uses the main chat model (g_model); triggers no load by itself.
     public native String embed(String text);
+
+    // ---- Resident embedding model (hybrid fast-lane) ----
+    // Loads a dedicated small (<=~1B) embedding model into a SECOND, resident native slot that
+    // coexists with the main chat model, so embedding requests never evict it (and vice-versa).
+    // CPU-only + mmap. Returns "ok" | "already-loaded" | an error string. Re-loading the same
+    // path is a no-op. Mirrors the MTP dual-model precedent.
+    public native String loadEmbeddingModel(String path);
+
+    // Embeds using the resident embedding model (loadEmbeddingModel) without touching the main
+    // chat model. Returns JSON {"embedding":[...]} or {"error":"..."} ("embedding model not
+    // loaded" if none is resident).
+    public native String embedResident(String text);
+
+    // Frees the resident embedding model + context. Safe to call when none is loaded.
+    public native void unloadEmbeddingModel();
 
     // Tokenize text; returns JSON {"tokens":[...],"count":N,"ids":[...]} or {"error":"..."}.
     public native String tokenize(String text);
 
     // Set max output tokens per generation (-1 = use remaining context).
     public native void setNPredict(int n);
+    /**
+     * Thinking budget for the next generation: -2 = thinking off, -1 = auto (cap thinking so the
+     * answer keeps room in the context), >= 0 = explicit token cap. Reset after each generation.
+     */
+    public native void setReasoningBudget(int n);
 
     // Set KV cache quantization types (GGML type IDs; 1=F16, 8=Q8_0, 7=Q5_1, 6=Q5_0, 3=Q4_1, 2=Q4_0, 20=IQ4_NL).
     public native void setKvCacheType(int typeK, int typeV);
@@ -86,6 +109,13 @@ public class LlamaNative {
     // are read into native memory, avoiding the large contiguous virtual-address reservation
     // that mmap needs. Applied at the next model init/initWithMmproj.
     public native void setUseMmap(boolean useMmap);
+
+    // Maximum tokens one image may produce in the multimodal projector (mtmd image_max_tokens);
+    // larger images are downscaled to fit. 0 = projector default. Applied at the next initWithMmproj.
+    public native void setImageMaxTokens(int maxTokens);
+
+    /** Run the multimodal projector (Vision encoder) on the GPU (only when GPU layers are enabled). Applied at the next init. */
+    public native void setMmprojUseGpu(boolean useGpu);
 
     // LoRA アダプタ（別ファイルのアダプタGGUF）を現在のモデル/コンテキストへ適用する。
     // 戻り値: 成功="", 失敗=エラーメッセージ。scale は実効強度（通常 1.0）。
@@ -96,7 +126,29 @@ public class LlamaNative {
     public native String getLoraAdapterInfo();
 
     // Token listener registration (native will keep a global ref)
-    public native void setTokenListener(TokenListener listener);
+    private native void nativeSetTokenListener(TokenListener listener);
+
+    // gpt-oss (harmony) output mode for the loaded model; set by ModelManager after each load.
+    private volatile boolean harmonyOutput;
+
+    public void setHarmonyOutput(boolean harmony) {
+        this.harmonyOutput = harmony;
+    }
+
+    public boolean isHarmonyOutput() {
+        return harmonyOutput;
+    }
+
+    /**
+     * Register the streaming token listener. For harmony (gpt-oss) models the stream is first
+     * rewritten to the {@code <think>…</think>answer} shape the rest of the app understands.
+     */
+    public void setTokenListener(TokenListener listener) {
+        if (listener != null && harmonyOutput && !(listener instanceof HarmonyFormat.ConvertingTokenListener)) {
+            listener = new HarmonyFormat.ConvertingTokenListener(listener);
+        }
+        nativeSetTokenListener(listener);
+    }
 
     // 新しく追加したネイティブ: JNI 側のログファイルパスを設定する
     public native void setLogPath(String path);

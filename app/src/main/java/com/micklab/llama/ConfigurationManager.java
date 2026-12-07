@@ -14,13 +14,40 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.List;
 
 public class ConfigurationManager {
     private static final String TAG = "ConfigurationManager";
     private static final String CONFIG_DIR = "configs";
     private static final String DEFAULT_CONFIG_NAME = "default";
+    /** Profile selected initially (fresh start / API fallback): the small, fast bundled model. */
+    public static final String INITIAL_CONFIG_NAME = "default Light";
+
+    // Descriptions that earlier app versions seeded for a bundled profile and that a newer bundle
+    // replaced. An installed profile still carrying one of these (i.e. never edited by the user) is
+    // updated to the current bundled description.
+    private static final Map<String, String[]> SUPERSEDED_BUNDLED_DESCRIPTIONS = new HashMap<>();
+    static {
+        SUPERSEDED_BUNDLED_DESCRIPTIONS.put("default", new String[]{
+                "Light and fast LLM model. Recommended for the first model to try on any device."
+        });
+    }
     
+    // Sampling values {temp, topP, topK, minP, penaltyRepeat, penaltyPresent} that earlier app
+    // versions seeded for a bundled profile. An installed profile whose six values still equal one
+    // of these snapshots (never edited) gets the current bundled values for those fields only.
+    // default Chat (Qwen3.5-2B): old values made think=true runs ruminate until n_ctx ran out
+    // (4/10 empty/wrong answers) and repeat_penalty 1.1 truncated answers whose words appeared in
+    // the thinking ("PONG" -> "P"); Qwen's recommended non-thinking set fixed both (2026-12-07).
+    private static final Map<String, double[][]> SUPERSEDED_BUNDLED_SAMPLING = new HashMap<>();
+    static {
+        SUPERSEDED_BUNDLED_SAMPLING.put("default Chat", new double[][]{
+                {0.7, 0.9, 40, 0.01, 1.1, 0.0},
+        });
+    }
+
     private final Context context;
     private final File configDir;
     
@@ -120,9 +147,21 @@ public class ConfigurationManager {
         // is smaller) and reload+retry once instead of failing. Default true. User-toggleable next to
         // Context Size in Settings.
         public boolean nCtxAutoExpand;
+        // Upper bound on the tokens one image may produce (mtmd image_max_tokens). Dynamic-resolution
+        // VLMs such as Qwen3-VL otherwise emit thousands of tokens for a large image, which overflows
+        // a small n_ctx; the projector downscales the image to fit this budget instead.
+        // 0 = use the projector's own default (GGUF metadata). Applied at model load.
+        public int imageMaxTokens;
+        // Run the multimodal projector (Vision encoder, mtmd) on the GPU. Default false = CPU:
+        // on the Adreno/OpenCL backend the image encode spikes GPU memory by ~3 GB, which makes the
+        // OEM per-process memory killer (ZTE DEBUG_HUGE_PROC, ~3.84 GB) SIGKILL the server.
+        // Only effective when the GPU backend is enabled. Applied at model load.
+        public boolean visionEncoderGpu;
 
         // Compute backend
         // 0=CPU  1=GPU  (NPU/HTP removed — Qualcomm Hexagon SDK redistribution restriction)
+        /** Default image token budget: keeps one image well inside a 2048–4096 n_ctx on device. */
+        public static final int DEFAULT_IMAGE_MAX_TOKENS = 1024;
         public static final int BACKEND_CPU     = 0;
         public static final int BACKEND_GPU     = 1;
         public int  backendType;
@@ -177,6 +216,8 @@ public class ConfigurationManager {
             enableThinking = true;
             useMmap = true;
             nCtxAutoExpand = true;
+            imageMaxTokens = DEFAULT_IMAGE_MAX_TOKENS;
+            visionEncoderGpu = false;
 
             // Backend defaults
             backendType = BACKEND_CPU;
@@ -254,6 +295,8 @@ public class ConfigurationManager {
             json.put("enableThinking", enableThinking);
             json.put("useMmap", useMmap);
             json.put("nCtxAutoExpand", nCtxAutoExpand);
+            json.put("imageMaxTokens", imageMaxTokens);
+            json.put("visionEncoderGpu", visionEncoderGpu);
 
             // Compute backend
             json.put("backendType", backendType);
@@ -337,6 +380,8 @@ public class ConfigurationManager {
             config.enableThinking = json.optBoolean("enableThinking", true);
             config.useMmap = json.optBoolean("useMmap", true);
         config.nCtxAutoExpand = json.optBoolean("nCtxAutoExpand", true);
+            config.imageMaxTokens = Math.max(0, json.optInt("imageMaxTokens", DEFAULT_IMAGE_MAX_TOKENS));
+            config.visionEncoderGpu = json.optBoolean("visionEncoderGpu", false);
 
             // Compute backend (backward compat: default CPU)
             config.backendType = json.optInt("backendType", Configuration.BACKEND_CPU);
@@ -410,7 +455,12 @@ public class ConfigurationManager {
                     String assetDesc = new JSONObject(assetContent).optString("description", "").trim();
                     if (!assetDesc.isEmpty()) {
                         Configuration saved = loadConfiguration(configName);
-                        if (saved.description == null || saved.description.trim().isEmpty()) {
+                        if (migrateSupersededSampling(configName, saved, assetContent)) {
+                            saveConfiguration(saved);
+                            Log.i(TAG, "Updated superseded bundled sampling values: " + configName);
+                        }
+                        if (saved.description == null || saved.description.trim().isEmpty()
+                                || isSupersededBundledDescription(configName, saved.description, assetDesc)) {
                             saved.description = assetDesc;
                             saveConfiguration(saved);
                             Log.d(TAG, "Patched description for bundled default: " + configName);
@@ -433,6 +483,69 @@ public class ConfigurationManager {
                 Log.e(TAG, "Failed to seed bundled default '" + configName + "'", e);
             }
         }
+    }
+
+    private static double[] samplingSnapshot(Configuration c) {
+        return new double[]{c.temp, c.topP, c.topK, c.minP, c.penaltyRepeat, c.penaltyPresent};
+    }
+
+    /** Applies the asset's sampling values when the saved ones are an unedited superseded bundle. */
+    private static boolean migrateSupersededSampling(String configName, Configuration saved, String assetContent)
+            throws JSONException {
+        double[][] olds = SUPERSEDED_BUNDLED_SAMPLING.get(configName);
+        if (olds == null || saved == null) {
+            return false;
+        }
+        double[] cur = samplingSnapshot(saved);
+        boolean matches = false;
+        for (double[] old : olds) {
+            boolean eq = true;
+            for (int i = 0; i < old.length && eq; i++) {
+                eq = Math.abs(old[i] - cur[i]) < 1e-6;
+            }
+            if (eq) {
+                matches = true;
+                break;
+            }
+        }
+        if (!matches) {
+            return false;
+        }
+        Configuration asset = Configuration.fromJSON(new JSONObject(assetContent));
+        if (java.util.Arrays.equals(samplingSnapshot(asset), cur)) {
+            return false;
+        }
+        saved.temp = asset.temp;
+        saved.topP = asset.topP;
+        saved.topK = asset.topK;
+        saved.minP = asset.minP;
+        saved.penaltyRepeat = asset.penaltyRepeat;
+        saved.penaltyPresent = asset.penaltyPresent;
+        return true;
+    }
+
+    private static boolean isSupersededBundledDescription(String configName, String saved, String assetDesc) {
+        String[] old = SUPERSEDED_BUNDLED_DESCRIPTIONS.get(configName);
+        if (old == null || saved == null || saved.trim().equals(assetDesc)) {
+            return false;
+        }
+        for (String o : old) {
+            if (o.equals(saved.trim())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Name of the profile to select when nothing else is chosen: {@link #INITIAL_CONFIG_NAME}
+     * ("default Light") when it exists, otherwise "default".
+     */
+    public String getInitialConfigName() {
+        if (new File(configDir, INITIAL_CONFIG_NAME + ".json").exists()) {
+            return INITIAL_CONFIG_NAME;
+        }
+        return DEFAULT_CONFIG_NAME;
     }
 
     private String readAsset(String path) throws IOException {

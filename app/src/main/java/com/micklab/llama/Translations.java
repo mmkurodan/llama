@@ -58,63 +58,144 @@ public final class Translations {
     public static String quickStart(Context ctx) {
         switch (AppLanguageManager.getOrInitDisplayLanguage(ctx)) {
             case "ja":
-                return "かんたん2ステップで始められます。\n\n" +
-                        "① メイン画面で「API/WebUI開始」を押します。\n" +
-                        "② 「ブラウザで開く」を押すと、Web AI チャットが開きます。\n\n" +
-                        "※ 初回のみ、モデルのダウンロードに時間と大容量の通信（数GBになる場合があります）が発生します。可能な限り Wi-Fi をご利用ください。\n\n" +
+                return "すぐに始められます。\n\n" +
+                        "メイン画面の「ブラウザで開く」を押すと、API/WebUI サーバーが自動的に起動し、Web AI チャットが開きます。\n\n" +
+                        "※ モデルのダウンロードが必要な場合は、ダウンロード前にファイルサイズを表示して確認します。大量のダウンロードが発生するため、可能な限り Wi-Fi をご利用ください。\n\n" +
                         "このほか、メイン画面の「ダイレクト実行」から端末上で直接プロンプトを試せます。別のモデルの利用や各種機能の有効化は「設定」ボタンから行えます。";
             case "fr":
-                return "Commencez en 2 étapes seulement.\n\n" +
-                        "1) Appuyez sur « Démarrer l'API/WebUI » sur l'écran principal.\n" +
-                        "2) Appuyez sur « Ouvrir dans le navigateur » pour ouvrir le Web AI Chat.\n\n" +
-                        "Remarque : la première fois uniquement, le téléchargement du modèle prend du temps et une grande quantité de données (potentiellement plusieurs Go). Utilisez le Wi-Fi si possible.\n\n" +
+                return "Prêt à démarrer.\n\n" +
+                        "Appuyez sur « Ouvrir dans le navigateur » sur l'écran principal : le serveur API/WebUI démarre automatiquement et le Web AI Chat s'ouvre.\n\n" +
+                        "Remarque : si un modèle doit être téléchargé, sa taille est affichée et une confirmation vous est demandée avant le téléchargement. Cela implique un téléchargement volumineux ; utilisez le Wi-Fi si possible.\n\n" +
                         "Vous pouvez aussi tester des invites directement sur l'appareil via « Exécution directe » sur l'écran principal. Utilisez d'autres modèles et activez d'autres fonctions depuis le bouton « Paramètres ».";
             case "es":
-                return "Empiece en solo 2 pasos.\n\n" +
-                        "1) Toque «Iniciar API/WebUI» en la pantalla principal.\n" +
-                        "2) Toque «Abrir en el navegador» para abrir el Web AI Chat.\n\n" +
-                        "Nota: solo la primera vez, descargar el modelo lleva tiempo y una gran cantidad de datos (posiblemente varios GB). Use Wi-Fi cuando sea posible.\n\n" +
+                return "Listo para empezar.\n\n" +
+                        "Toque «Abrir en el navegador» en la pantalla principal: el servidor API/WebUI se inicia automáticamente y se abre el Web AI Chat.\n\n" +
+                        "Nota: si hay que descargar un modelo, se muestra su tamaño y se le pide confirmación antes de la descarga. Implica una descarga de gran tamaño; use Wi-Fi cuando sea posible.\n\n" +
                         "También puede probar prompts directamente en el dispositivo desde «Ejecución directa» en la pantalla principal. Use otros modelos y active más funciones desde el botón «Configuración».";
             case "pt":
-                return "Comece em apenas 2 passos.\n\n" +
-                        "1) Toque em \"Iniciar API/WebUI\" na tela principal.\n" +
-                        "2) Toque em \"Abrir no navegador\" para abrir o Web AI Chat.\n\n" +
-                        "Observação: apenas na primeira vez, baixar o modelo leva tempo e uma grande quantidade de dados (possivelmente vários GB). Use Wi-Fi quando possível.\n\n" +
+                return "Pronto para começar.\n\n" +
+                        "Toque em \"Abrir no navegador\" na tela principal: o servidor API/WebUI inicia automaticamente e o Web AI Chat é aberto.\n\n" +
+                        "Observação: se for preciso baixar um modelo, o tamanho é exibido e é pedida confirmação antes do download. Isso envolve um download volumoso; use Wi-Fi quando possível.\n\n" +
                         "Você também pode testar prompts diretamente no dispositivo em \"Execução direta\" na tela principal. Use outros modelos e ative mais recursos pelo botão \"Configurações\".";
             case "de":
-                return "In nur 2 Schritten loslegen.\n\n" +
-                        "1) Tippen Sie auf „API/WebUI starten“ auf dem Hauptbildschirm.\n" +
-                        "2) Tippen Sie auf „Im Browser öffnen“, um den Web-KI-Chat zu öffnen.\n\n" +
-                        "Hinweis: Nur beim ersten Mal dauert das Herunterladen des Modells und benötigt eine große Datenmenge (möglicherweise mehrere GB). Verwenden Sie nach Möglichkeit WLAN.\n\n" +
+                return "Sofort startklar.\n\n" +
+                        "Tippen Sie auf dem Hauptbildschirm auf „Im Browser öffnen“: Der API/WebUI-Server startet automatisch und der Web-KI-Chat öffnet sich.\n\n" +
+                        "Hinweis: Muss ein Modell heruntergeladen werden, wird vorher die Dateigröße angezeigt und um Bestätigung gebeten. Dabei fällt ein großer Download an; verwenden Sie nach Möglichkeit WLAN.\n\n" +
                         "Sie können Eingaben auch direkt auf dem Gerät über „Direktausführung“ auf dem Hauptbildschirm testen. Nutzen Sie andere Modelle und aktivieren Sie weitere Funktionen über die Schaltfläche „Einstellungen“.";
             case "it":
-                return "Inizia in soli 2 passaggi.\n\n" +
-                        "1) Tocca \"Avvia API/WebUI\" nella schermata principale.\n" +
-                        "2) Tocca \"Apri nel browser\" per aprire il Web AI Chat.\n\n" +
-                        "Nota: solo la prima volta, scaricare il modello richiede tempo e una grande quantità di dati (possibilmente diversi GB). Usa il Wi-Fi quando possibile.\n\n" +
+                return "Pronto per iniziare.\n\n" +
+                        "Tocca \"Apri nel browser\" nella schermata principale: il server API/WebUI si avvia automaticamente e si apre il Web AI Chat.\n\n" +
+                        "Nota: se occorre scaricare un modello, ne viene mostrata la dimensione e viene chiesta conferma prima del download. Comporta un download di grandi dimensioni; usa il Wi-Fi quando possibile.\n\n" +
                         "Puoi anche provare i prompt direttamente sul dispositivo da \"Esecuzione diretta\" nella schermata principale. Usa altri modelli e abilita altre funzioni dal pulsante \"Impostazioni\".";
             case "zh":
-                return "只需 2 步即可开始。\n\n" +
-                        "① 在主界面点按“启动 API/WebUI”。\n" +
-                        "② 点按“在浏览器中打开”即可打开 Web AI 聊天。\n\n" +
-                        "注意：仅首次下载模型会耗时并产生大量流量（可能达数 GB）。请尽量使用 Wi-Fi。\n\n" +
+                return "立即开始使用。\n\n" +
+                        "在主界面点按“在浏览器中打开”，API/WebUI 服务器会自动启动并打开 Web AI 聊天。\n\n" +
+                        "注意：需要下载模型时，会在下载前显示文件大小并请求确认。这将产生大量下载，请尽量使用 Wi-Fi。\n\n" +
                         "此外，你还可以在主界面的“直接运行”中直接在设备上试用提示。使用其他模型或启用更多功能，可通过“设置”按钮进行。";
             case "ko":
-                return "단 2단계로 시작할 수 있습니다.\n\n" +
-                        "① 메인 화면에서 \"API/WebUI 시작\"을 누릅니다.\n" +
-                        "② \"브라우저에서 열기\"를 누르면 웹 AI 채팅이 열립니다.\n\n" +
-                        "참고: 최초 1회에 한해 모델 다운로드에 시간이 걸리고 대용량 데이터(수 GB일 수 있음)가 발생합니다. 가능하면 Wi-Fi를 사용하세요.\n\n" +
+                return "바로 시작할 수 있습니다.\n\n" +
+                        "메인 화면에서 \"브라우저에서 열기\"를 누르면 API/WebUI 서버가 자동으로 시작되고 웹 AI 채팅이 열립니다.\n\n" +
+                        "참고: 모델 다운로드가 필요한 경우 다운로드 전에 파일 크기를 표시하고 확인을 요청합니다. 대용량 다운로드가 발생하므로 가능하면 Wi-Fi를 사용하세요.\n\n" +
                         "이 밖에도 메인 화면의 \"직접 실행\"에서 기기에서 직접 프롬프트를 시험해 볼 수 있습니다. 다른 모델 사용이나 기능 활성화는 \"설정\" 버튼에서 할 수 있습니다.";
             default:
-                return "Get started in just 2 steps.\n\n" +
-                        "1) Tap \"Start API/WebUI\" on the main screen.\n" +
-                        "2) Tap \"Open in browser\" to open the Web AI Chat.\n\n" +
-                        "Note: the first time only, downloading the model takes time and a large amount of data (possibly several GB). Please use Wi-Fi when possible.\n\n" +
+                return "Ready to go.\n\n" +
+                        "Tap \"Open in browser\" on the main screen: the API/WebUI server starts automatically and the Web AI Chat opens.\n\n" +
+                        "Note: when a model needs to be downloaded, its size is shown and you are asked to confirm first. This involves a large download; please use Wi-Fi when possible.\n\n" +
                         "You can also try prompts directly on the device from \"Direct Run\" on the main screen. Use other models and enable more features from the \"Settings\" button.";
         }
     }
 
     private static void registerAll() {
+        // ---- i18n review 2026-11-24: previously untranslated app strings
+        e("Select Profile", "Choisir un profil", "Seleccionar perfil", "Selecionar perfil", "Profil auswählen", "Seleziona profilo", "选择配置文件", "프로필 선택");
+        e("Model: ", "Modèle : ", "Modelo: ", "Modelo: ", "Modell: ", "Modello: ", "模型：", "모델: ");
+        e("(auto)", "(auto)", "(automático)", "(automático)", "(automatisch)", "(automatico)", "（自动检测）", "(자동 감지)");
+        e("Exit", "Quitter", "Salir", "Sair", "Beenden", "Esci", "退出", "종료");
+        e("\n\nProfile: ", "\n\nProfil : ", "\n\nPerfil: ", "\n\nPerfil: ", "\n\nProfil: ", "\n\nProfilo: ", "\n\n配置文件：", "\n\n프로필: ");
+        e("Exit app", "Quitter l'application", "Salir de la app", "Sair do app", "App beenden", "Esci dall'app", "退出应用", "앱 종료");
+        e("This stops the API/WebUI server and fully quits the app. Continue?", "Le serveur API/WebUI sera arrêté et l'application entièrement fermée. Continuer ?", "Se detendrá el servidor API/WebUI y la app se cerrará por completo. ¿Continuar?", "O servidor API/WebUI será parado e o app será totalmente encerrado. Continuar?", "Der API/WebUI-Server wird gestoppt und die App vollständig beendet. Fortfahren?", "Il server API/WebUI verrà arrestato e l'app chiusa completamente. Continuare?", "将停止 API/WebUI 服务器并完全退出应用。继续吗？", "API/WebUI 서버를 중지하고 앱을 완전히 종료합니다. 계속할까요?");
+        e("Ethernet", "Ethernet", "Ethernet", "Ethernet", "Ethernet", "Ethernet", "有线网络", "유선 LAN");
+        e("USB tether", "Partage USB", "Anclaje USB", "Ancoragem USB", "USB-Tethering", "Tethering USB", "USB 网络共享", "USB 테더링");
+        e("BT tether", "Partage Bluetooth", "Anclaje Bluetooth", "Ancoragem Bluetooth", "Bluetooth-Tethering", "Tethering Bluetooth", "蓝牙网络共享", "블루투스 테더링");
+        e("Hotspot", "Point d'accès", "Punto de acceso", "Ponto de acesso", "Hotspot", "Hotspot", "热点", "핫스팟");
+        e("Off", "Désactivé", "Desactivado", "Desativado", "Aus", "Disattivato", "关闭", "끔");
+        e("Low (200ms)", "Faible (200 ms)", "Bajo (200 ms)", "Baixo (200 ms)", "Niedrig (200 ms)", "Basso (200 ms)", "低（200ms）", "낮음 (200ms)");
+        e("Medium (500ms)", "Moyen (500 ms)", "Medio (500 ms)", "Médio (500 ms)", "Mittel (500 ms)", "Medio (500 ms)", "中（500ms）", "보통 (500ms)");
+        e("High (1000ms)", "Élevé (1000 ms)", "Alto (1000 ms)", "Alto (1000 ms)", "Hoch (1000 ms)", "Alto (1000 ms)", "高（1000ms）", "높음 (1000ms)");
+        e("Recycle interval (min):", "Intervalle de redémarrage (min) :", "Intervalo de reinicio (min):", "Intervalo de reinício (min):", "Neustart-Intervall (Min.):", "Intervallo di riavvio (min):", "重启间隔（分钟）：", "재시작 간격(분):");
+        e("Save Configuration", "Enregistrer la configuration", "Guardar configuración", "Salvar configuração", "Konfiguration speichern", "Salva configurazione", "保存配置", "구성 저장");
+        e("Save", "Enregistrer", "Guardar", "Salvar", "Speichern", "Salva", "保存", "저장");
+        e("Delete Configuration", "Supprimer la configuration", "Eliminar configuración", "Excluir configuração", "Konfiguration löschen", "Elimina configurazione", "删除配置", "구성 삭제");
+        e("Could not open Google Play", "Impossible d'ouvrir Google Play", "No se pudo abrir Google Play", "Não foi possível abrir o Google Play", "Google Play konnte nicht geöffnet werden", "Impossibile aprire Google Play", "无法打开 Google Play", "Google Play를 열 수 없습니다");
+        e("Fast Embed model", "Modèle d'embedding rapide", "Modelo de embedding rápido", "Modelo de embedding rápido", "Schnelles Embedding-Modell", "Modello di embedding rapido", "快速嵌入模型", "고속 임베딩 모델");
+        e("Embedding model:", "Modèle d'embedding :", "Modelo de embedding:", "Modelo de embedding:", "Embedding-Modell:", "Modello di embedding:", "嵌入模型：", "임베딩 모델:");
+        e("Fast embed disabled", "Embedding rapide désactivé", "Embedding rápido desactivado", "Embedding rápido desativado", "Schnelles Embedding deaktiviert", "Embedding rapido disattivato", "已关闭快速嵌入", "고속 임베딩을 껐습니다");
+        e("Fast embed enabled: ", "Embedding rapide activé : ", "Embedding rápido activado: ", "Embedding rápido ativado: ", "Schnelles Embedding aktiviert: ", "Embedding rapido attivato: ", "已开启快速嵌入：", "고속 임베딩을 켰습니다: ");
+        e("Embedding model set: ", "Modèle d'embedding défini : ", "Modelo de embedding establecido: ", "Modelo de embedding definido: ", "Embedding-Modell festgelegt: ", "Modello di embedding impostato: ", "已设置嵌入模型：", "임베딩 모델 설정: ");
+        e("Dark Mode", "Mode sombre", "Modo oscuro", "Modo escuro", "Dunkelmodus", "Modalità scura", "深色模式", "다크 모드");
+        e("s", "s", "s", "s", "s", "s", "秒", "초");
+        e("Already exempt from battery optimization", "Déjà exclu de l'optimisation de la batterie", "Ya excluido de la optimización de batería", "Já excluído da otimização de bateria", "Bereits von der Akkuoptimierung ausgenommen", "Già escluso dall'ottimizzazione della batteria", "已从电池优化中排除", "이미 배터리 최적화에서 제외되어 있습니다");
+        e("Could not open battery optimization settings", "Impossible d'ouvrir les paramètres d'optimisation de la batterie", "No se pudo abrir la configuración de optimización de batería", "Não foi possível abrir as configurações de otimização de bateria", "Einstellungen zur Akkuoptimierung konnten nicht geöffnet werden", "Impossibile aprire le impostazioni di ottimizzazione della batteria", "无法打开电池优化设置", "배터리 최적화 설정을 열 수 없습니다");
+        e("▼ Connection check", "▼ Vérification de la connexion", "▼ Comprobación de conexión", "▼ Verificação de conexão", "▼ Verbindungsprüfung", "▼ Verifica connessione", "▼ 连接检查", "▼ 연결 확인");
+        e("▶ Connection check (tap to expand)", "▶ Vérification de la connexion (toucher pour développer)", "▶ Comprobación de conexión (toque para expandir)", "▶ Verificação de conexão (toque para expandir)", "▶ Verbindungsprüfung (zum Aufklappen tippen)", "▶ Verifica connessione (tocca per espandere)", "▶ 连接检查（点按展开）", "▶ 연결 확인 (눌러서 펼치기)");
+        e("Carrier", "Réseau mobile", "Red móvil", "Rede móvel", "Mobilfunk", "Rete mobile", "运营商网络", "통신사 회선");
+        e("Model name or keyword (free text, optional)", "Nom du modèle ou mot-clé (texte libre, facultatif)", "Nombre del modelo o palabra clave (texto libre, opcional)", "Nome do modelo ou palavra-chave (texto livre, opcional)", "Modellname oder Stichwort (Freitext, optional)", "Nome del modello o parola chiave (testo libero, facoltativo)", "模型名称或关键词（自由输入，可选）", "모델 이름 또는 키워드 (자유 입력, 선택)");
+        e("No files for the selected quantization; showing all", "Aucun fichier pour la quantification choisie ; affichage de tous", "No hay archivos para la cuantización elegida; se muestran todos", "Nenhum arquivo para a quantização escolhida; mostrando todos", "Keine Dateien für die gewählte Quantisierung; alle werden angezeigt", "Nessun file per la quantizzazione scelta; vengono mostrati tutti", "没有所选量化的文件，显示全部", "선택한 양자화의 파일이 없어 전체를 표시합니다");
+        e("Downloaded mmproj (not loaded)", "mmproj téléchargé (non chargé)", "mmproj descargado (no cargado)", "mmproj baixado (não carregado)", "mmproj heruntergeladen (nicht geladen)", "mmproj scaricato (non caricato)", "已下载 mmproj（未加载）", "mmproj를 다운로드했습니다 (로드 안 함)");
+        e("Backup failed: ", "Échec de la sauvegarde : ", "Error en la copia de seguridad: ", "Falha no backup: ", "Sicherung fehlgeschlagen: ", "Backup non riuscito: ", "备份失败：", "백업 실패: ");
+        e("Restore failed: ", "Échec de la restauration : ", "Error al restaurar: ", "Falha na restauração: ", "Wiederherstellung fehlgeschlagen: ", "Ripristino non riuscito: ", "恢复失败：", "복원 실패: ");
+        e("Import from device…", "Importer depuis l'appareil…", "Importar desde el dispositivo…", "Importar do dispositivo…", "Vom Gerät importieren…", "Importa dal dispositivo…", "从设备导入…", "기기에서 가져오기…");
+        e("Profile Description:", "Description du profil :", "Descripción del perfil:", "Descrição do perfil:", "Profilbeschreibung:", "Descrizione del profilo:", "配置文件说明：", "프로필 설명:");
+        e("Describe this profile (optional)", "Décrivez ce profil (facultatif)", "Describe este perfil (opcional)", "Descreva este perfil (opcional)", "Profil beschreiben (optional)", "Descrivi questo profilo (facoltativo)", "描述此配置文件（可选）", "이 프로필 설명 (선택)");
+        e("Auto-expand context (n_ctx):", "Extension auto du contexte (n_ctx) :", "Ampliar contexto automáticamente (n_ctx):", "Expandir contexto automaticamente (n_ctx):", "Kontext automatisch erweitern (n_ctx):", "Espansione automatica del contesto (n_ctx):", "自动扩展上下文 (n_ctx)：", "컨텍스트 자동 확장 (n_ctx):");
+        e("Vision Encoder on GPU:", "Encodeur de vision sur GPU :", "Codificador de visión en GPU:", "Codificador de visão na GPU:", "Vision-Encoder auf GPU:", "Encoder visivo su GPU:", "在 GPU 上运行视觉编码器：", "비전 인코더를 GPU에서 실행:");
+        e("Top-p (top_p):", "Top-p (top_p) :", "Top-p (top_p):", "Top-p (top_p):", "Top-p (top_p):", "Top-p (top_p):", "Top-p (top_p)：", "Top-p (top_p):");
+        e("Top-k (top_k):", "Top-k (top_k) :", "Top-k (top_k):", "Top-k (top_k):", "Top-k (top_k):", "Top-k (top_k):", "Top-k (top_k)：", "Top-k (top_k):");
+        e("Min-p:", "Min-p :", "Min-p:", "Min-p:", "Min-p:", "Min-p:", "Min-p：", "Min-p:");
+        e("Typical P:", "Typical P :", "Typical P:", "Typical P:", "Typical P:", "Typical P:", "Typical P：", "Typical P:");
+        e("Top-N-Sigma:", "Top-N-Sigma :", "Top-N-Sigma:", "Top-N-Sigma:", "Top-N-Sigma:", "Top-N-Sigma:", "Top-N-Sigma：", "Top-N-Sigma:");
+        e("GGUF Generator Link", "Lien vers le générateur GGUF", "Enlace al generador GGUF", "Link do gerador GGUF", "Link zum GGUF-Generator", "Link al generatore GGUF", "GGUF 生成器链接", "GGUF 생성기 링크");
+        e("MTP speculative decoding (experimental)", "Décodage spéculatif MTP (expérimental)", "Decodificación especulativa MTP (experimental)", "Decodificação especulativa MTP (experimental)", "Spekulatives MTP-Decoding (experimentell)", "Decodifica speculativa MTP (sperimentale)", "MTP 推测解码（实验性）", "MTP 추측 디코딩 (실험적)");
+        e("n_draft:", "n_draft :", "n_draft:", "n_draft:", "n_draft:", "n_draft:", "n_draft：", "n_draft:");
+        e("MTP draft model (default: own head)", "Modèle brouillon MTP (par défaut : tête intégrée)", "Modelo borrador MTP (predeterminado: cabeza propia)", "Modelo rascunho MTP (padrão: cabeça própria)", "MTP-Entwurfsmodell (Standard: eigener Kopf)", "Modello bozza MTP (predefinito: testa integrata)", "MTP 草稿模型（默认：自带头）", "MTP 드래프트 모델 (기본: 자체 헤드)");
+        e("Please enter a prompt", "Veuillez saisir une invite", "Introduce un prompt", "Digite um prompt", "Bitte eine Eingabe machen", "Inserisci un prompt", "请输入提示词", "프롬프트를 입력하세요");
+        e("Failed to load model. Please check Settings.", "Échec du chargement du modèle. Vérifiez les paramètres.", "No se pudo cargar el modelo. Revisa la configuración.", "Falha ao carregar o modelo. Verifique as configurações.", "Modell konnte nicht geladen werden. Bitte Einstellungen prüfen.", "Impossibile caricare il modello. Controlla le impostazioni.", "模型加载失败，请检查设置。", "모델을 불러오지 못했습니다. 설정을 확인하세요.");
+        e("Prompt build error: ", "Erreur de construction de l'invite : ", "Error al construir el prompt: ", "Erro ao montar o prompt: ", "Fehler beim Erstellen des Prompts: ", "Errore nella costruzione del prompt: ", "提示词构建错误：", "프롬프트 생성 오류: ");
+        e("Generate error: ", "Erreur de génération : ", "Error de generación: ", "Erro de geração: ", "Generierungsfehler: ", "Errore di generazione: ", "生成错误：", "생성 오류: ");
+        e("Model re-initialized successfully", "Modèle réinitialisé", "Modelo reiniciado correctamente", "Modelo reinicializado com sucesso", "Modell erfolgreich neu initialisiert", "Modello reinizializzato", "模型已重新初始化", "모델을 다시 초기화했습니다");
+        e("Model re-initialization is already in progress", "La réinitialisation du modèle est déjà en cours", "El reinicio del modelo ya está en curso", "A reinicialização do modelo já está em andamento", "Neuinitialisierung läuft bereits", "Reinizializzazione del modello già in corso", "模型正在重新初始化", "모델 재초기화가 이미 진행 중입니다");
+        e("Model re-initialization failed", "Échec de la réinitialisation du modèle", "Error al reiniciar el modelo", "Falha ao reinicializar o modelo", "Neuinitialisierung fehlgeschlagen", "Reinizializzazione del modello non riuscita", "模型重新初始化失败", "모델 재초기화에 실패했습니다");
+        e("Model re-initialization error: ", "Erreur de réinitialisation du modèle : ", "Error al reiniciar el modelo: ", "Erro ao reinicializar o modelo: ", "Fehler bei der Neuinitialisierung: ", "Errore di reinizializzazione: ", "模型重新初始化错误：", "모델 재초기화 오류: ");
+        e("Log file does not exist", "Le fichier journal n'existe pas", "El archivo de registro no existe", "O arquivo de log não existe", "Protokolldatei existiert nicht", "Il file di log non esiste", "日志文件不存在", "로그 파일이 없습니다");
+        e("Failed to read log file: ", "Impossible de lire le journal : ", "No se pudo leer el registro: ", "Falha ao ler o log: ", "Protokoll konnte nicht gelesen werden: ", "Impossibile leggere il log: ", "读取日志文件失败：", "로그 파일을 읽지 못했습니다: ");
+        e("No log or response content to download", "Aucun journal ni réponse à télécharger", "No hay registro ni respuesta para descargar", "Nenhum log ou resposta para baixar", "Kein Protokoll oder Antwort zum Herunterladen", "Nessun log o risposta da scaricare", "没有可下载的日志或响应内容", "다운로드할 로그나 응답이 없습니다");
+        e("No destination selected", "Aucune destination choisie", "No se seleccionó destino", "Nenhum destino selecionado", "Kein Ziel ausgewählt", "Nessuna destinazione selezionata", "未选择保存位置", "저장 위치를 선택하지 않았습니다");
+        e("No log content to save", "Aucun journal à enregistrer", "No hay registro para guardar", "Nenhum log para salvar", "Kein Protokoll zum Speichern", "Nessun log da salvare", "没有可保存的日志", "저장할 로그가 없습니다");
+        e("Failed to open destination", "Impossible d'ouvrir la destination", "No se pudo abrir el destino", "Falha ao abrir o destino", "Ziel konnte nicht geöffnet werden", "Impossibile aprire la destinazione", "无法打开保存位置", "저장 위치를 열 수 없습니다");
+        e("Log saved", "Journal enregistré", "Registro guardado", "Log salvo", "Protokoll gespeichert", "Log salvato", "日志已保存", "로그를 저장했습니다");
+        e("Failed to save log file: ", "Impossible d'enregistrer le journal : ", "No se pudo guardar el registro: ", "Falha ao salvar o log: ", "Protokoll konnte nicht gespeichert werden: ", "Impossibile salvare il log: ", "保存日志文件失败：", "로그 파일을 저장하지 못했습니다: ");
+        e("Llama API + WebUI Server", "Serveur Llama API + WebUI", "Servidor Llama API + WebUI", "Servidor Llama API + WebUI", "Llama API- + WebUI-Server", "Server Llama API + WebUI", "Llama API + WebUI 服务器", "Llama API + WebUI 서버");
+        e("Keeps the Llama API/WebUI server running in the background", "Maintient le serveur Llama API/WebUI actif en arrière-plan", "Mantiene el servidor Llama API/WebUI en segundo plano", "Mantém o servidor Llama API/WebUI em segundo plano", "Hält den Llama API/WebUI-Server im Hintergrund aktiv", "Mantiene attivo in background il server Llama API/WebUI", "让 Llama API/WebUI 服务器在后台持续运行", "Llama API/WebUI 서버를 백그라운드에서 계속 실행합니다");
+        e("Starting...", "Démarrage...", "Iniciando...", "Iniciando...", "Wird gestartet...", "Avvio...", "正在启动...", "시작 중...");
+        e("Stop", "Arrêter", "Detener", "Parar", "Stopp", "Arresta", "停止", "중지");
+        e("API + WebUI on port ", "API + WebUI sur le port ", "API + WebUI en el puerto ", "API + WebUI na porta ", "API + WebUI auf Port ", "API + WebUI sulla porta ", "API + WebUI 端口 ", "API + WebUI 포트 ");
+        e("Stopped", "Arrêté", "Detenido", "Parado", "Gestoppt", "Arrestato", "已停止", "중지됨");
+        e("Error: ", "Erreur : ", "Error: ", "Erro: ", "Fehler: ", "Errore: ", "错误：", "오류: ");
+        e("Loading: ", "Chargement : ", "Cargando: ", "Carregando: ", "Wird geladen: ", "Caricamento: ", "正在加载：", "로드 중: ");
+        e("Ready: ", "Prêt : ", "Listo: ", "Pronto: ", "Bereit: ", "Pronto: ", "就绪：", "준비됨: ");
+        e("Generating...", "Génération...", "Generando...", "Gerando...", "Generiert...", "Generazione...", "正在生成...", "생성 중...");
+        e("Notifications are off", "Les notifications sont désactivées", "Las notificaciones están desactivadas", "As notificações estão desativadas", "Benachrichtigungen sind aus", "Le notifiche sono disattivate", "通知已关闭", "알림이 꺼져 있습니다");
+        e("Notifications are not allowed, so the ongoing server notification (with Stop/Exit) is not shown. The API/WebUI server still works normally; stop or exit it from the buttons on the main screen. You can allow notifications in the system settings at any time.", "Les notifications ne sont pas autorisées : la notification permanente du serveur (avec Arrêter/Quitter) n'est pas affichée. Le serveur API/WebUI fonctionne normalement ; arrêtez-le ou quittez depuis les boutons de l'écran principal. Vous pouvez autoriser les notifications à tout moment dans les paramètres du système.", "Las notificaciones no están permitidas, por lo que no se muestra la notificación permanente del servidor (con Detener/Salir). El servidor API/WebUI funciona con normalidad; deténgalo o salga desde los botones de la pantalla principal. Puede permitir las notificaciones en los ajustes del sistema en cualquier momento.", "As notificações não estão permitidas, então a notificação contínua do servidor (com Parar/Sair) não é exibida. O servidor API/WebUI funciona normalmente; pare ou saia pelos botões da tela principal. Você pode permitir as notificações nas configurações do sistema a qualquer momento.", "Benachrichtigungen sind nicht erlaubt, daher wird die dauerhafte Server-Benachrichtigung (mit Stopp/Beenden) nicht angezeigt. Der API/WebUI-Server funktioniert normal; stoppen oder beenden Sie ihn über die Schaltflächen auf dem Hauptbildschirm. Benachrichtigungen können jederzeit in den Systemeinstellungen erlaubt werden.", "Le notifiche non sono consentite, quindi la notifica permanente del server (con Arresta/Esci) non viene mostrata. Il server API/WebUI funziona normalmente; arrestalo o esci dai pulsanti della schermata principale. Puoi consentire le notifiche nelle impostazioni di sistema in qualsiasi momento.", "未允许通知，因此不会显示服务器运行中的常驻通知（含停止/退出按钮）。API/WebUI 服务器仍会正常运行；请通过主界面的按钮停止或退出。你可以随时在系统设置中允许通知。", "알림이 허용되지 않아 서버 실행 중 상시 알림(중지/종료 버튼 포함)이 표시되지 않습니다. API/WebUI 서버는 정상적으로 작동하며, 중지·종료는 메인 화면의 버튼으로 할 수 있습니다. 알림은 언제든지 시스템 설정에서 허용할 수 있습니다.");
+        e("Open notification settings", "Ouvrir les paramètres de notification", "Abrir ajustes de notificaciones", "Abrir configurações de notificação", "Benachrichtigungseinstellungen öffnen", "Apri impostazioni notifiche", "打开通知设置", "알림 설정 열기");
+        e("Could not open notification settings", "Impossible d'ouvrir les paramètres de notification", "No se pudieron abrir los ajustes de notificaciones", "Não foi possível abrir as configurações de notificação", "Benachrichtigungseinstellungen konnten nicht geöffnet werden", "Impossibile aprire le impostazioni delle notifiche", "无法打开通知设置", "알림 설정을 열 수 없습니다");
+        e("Tap here to start the Web AI Chat", "Appuyez ici pour démarrer le Web AI Chat", "Toque aquí para iniciar el Web AI Chat", "Toque aqui para iniciar o Web AI Chat", "Hier tippen, um den Web-KI-Chat zu starten", "Tocca qui per avviare il Web AI Chat", "点按此处开始 Web AI 聊天", "여기를 눌러 웹 AI 채팅을 시작하세요");
+        // Model download confirmation / progress (DownloadUi) and Web UI auto-start (MainActivity)
+        e("The following files will be downloaded.", "Les fichiers suivants vont être téléchargés.", "Se descargarán los siguientes archivos.", "Os seguintes arquivos serão baixados.", "Die folgenden Dateien werden heruntergeladen.", "Verranno scaricati i seguenti file.", "将下载以下文件。", "다음 파일을 다운로드합니다.");
+        e("Total size: ", "Taille totale : ", "Tamaño total: ", "Tamanho total: ", "Gesamtgröße: ", "Dimensione totale: ", "总大小：", "총 크기: ");
+        e("This uses a large amount of data; Wi-Fi is strongly recommended. Download now?", "Cela consomme beaucoup de données ; le Wi-Fi est fortement recommandé. Télécharger maintenant ?", "Consume muchos datos; se recomienda usar Wi-Fi. ¿Descargar ahora?", "Isso consome muitos dados; recomenda-se usar Wi-Fi. Baixar agora?", "Dies benötigt viele Daten; WLAN wird dringend empfohlen. Jetzt herunterladen?", "Consuma molti dati; si consiglia vivamente il Wi-Fi. Scaricare ora?", "这会产生大量流量，强烈建议使用 Wi-Fi。现在下载吗？", "대용량 데이터가 발생하므로 Wi-Fi 사용을 권장합니다. 지금 다운로드할까요?");
+        e("Downloading model", "Téléchargement du modèle", "Descargando modelo", "Baixando modelo", "Modell wird heruntergeladen", "Download del modello", "正在下载模型", "모델 다운로드 중");
+        e("Continue in background", "Continuer en arrière-plan", "Continuar en segundo plano", "Continuar em segundo plano", "Im Hintergrund fortsetzen", "Continua in background", "在后台继续", "백그라운드에서 계속");
+        e("Starting the API/WebUI server...", "Démarrage du serveur API/WebUI...", "Iniciando el servidor API/WebUI...", "Iniciando o servidor API/WebUI...", "API/WebUI-Server wird gestartet...", "Avvio del server API/WebUI...", "正在启动 API/WebUI 服务器...", "API/WebUI 서버를 시작하는 중...");
         e("Busy wait timeout for queued requests:", "Délai d'attente pour les requêtes en file :", "Tiempo de espera para solicitudes en cola:", "Tempo de espera para solicitações na fila:", "Wartezeit für eingereihte Anfragen:", "Timeout di attesa per le richieste in coda:", "排队请求的等待超时：", "대기 중인 요청의 대기 시간 제한:");
         e("Unlimited (wait forever)", "Illimité (attendre indéfiniment)", "Ilimitado (esperar indefinidamente)", "Ilimitado (esperar para sempre)", "Unbegrenzt (unendlich warten)", "Illimitato (attendi per sempre)", "无限制（一直等待）", "무제한(계속 대기)");
         e("Run during sleep (more battery)", "Actif en veille (plus de batterie)", "Activo en suspensión (más batería)", "Ativo em suspensão (mais bateria)", "Im Ruhezustand aktiv (mehr Akku)", "Attivo in sospensione (più batteria)", "休眠时也运行（更耗电）", "절전 중에도 실행(배터리 소모 증가)");
@@ -290,6 +371,8 @@ public final class Translations {
         e("Load Selected Config", "Charger la config sélectionnée", "Cargar la config seleccionada", "Carregar a config selecionada", "Ausgewählte Konfiguration laden", "Carica la config selezionata", "加载所选配置", "선택한 구성 로드");
         e("Backup Profiles", "Sauvegarder les profils", "Hacer copia de seguridad de perfiles", "Fazer backup dos perfis", "Profile sichern", "Backup dei profili", "备份配置文件", "프로필 백업");
         e("Restore Profiles", "Restaurer les profils", "Restaurar perfiles", "Restaurar perfis", "Profile wiederherstellen", "Ripristina profili", "恢复配置文件", "프로필 복원");
+        e("Backing up", "Sauvegarde en cours", "Haciendo copia de seguridad", "Fazendo backup", "Sicherung läuft", "Backup in corso", "正在备份", "백업 중");
+        e("Restoring", "Restauration en cours", "Restaurando", "Restaurando", "Wiederherstellung läuft", "Ripristino in corso", "正在恢复", "복원 중");
         e("Backup & Restore", "Sauvegarde et restauration", "Copia de seguridad y restauración", "Backup e restauração", "Sichern und Wiederherstellen", "Backup e ripristino", "备份与恢复", "백업 및 복원");
         e("Model Loading", "Chargement du modèle", "Carga de modelo", "Carregamento de modelo", "Modell laden", "Caricamento del modello", "模型加载", "모델 로드");
         e("Model Management", "Gestion des modèles", "Gestión de modelos", "Gerenciamento de modelos", "Modellverwaltung", "Gestione modelli", "模型管理", "모델 관리");
@@ -409,7 +492,6 @@ public final class Translations {
         e("Web AI Chat", "Chat IA Web", "Chat IA web", "Chat de IA na Web", "Web-KI-Chat", "Chat IA web", "Web AI 聊天", "웹 AI 채팅");
         e("Open in browser", "Ouvrir dans le navigateur", "Abrir en el navegador", "Abrir no navegador", "Im Browser öffnen", "Apri nel browser", "在浏览器中打开", "브라우저에서 열기");
         e("Continue", "Continuer", "Continuar", "Continuar", "Fortfahren", "Continua", "继续", "계속");
-        e("The model will be downloaded now. The first time only, this takes time and a large amount of data (possibly several GB). Wi-Fi is strongly recommended. Continue?", "Le modèle va maintenant être téléchargé. La première fois uniquement, cela prend du temps et une grande quantité de données (potentiellement plusieurs Go). Le Wi-Fi est fortement recommandé. Continuer ?", "El modelo se descargará ahora. Solo la primera vez, esto lleva tiempo y una gran cantidad de datos (posiblemente varios GB). Se recomienda encarecidamente Wi-Fi. ¿Continuar?", "O modelo será baixado agora. Apenas na primeira vez, isso leva tempo e uma grande quantidade de dados (possivelmente vários GB). Wi-Fi é altamente recomendado. Continuar?", "Das Modell wird jetzt heruntergeladen. Nur beim ersten Mal dauert dies und benötigt eine große Datenmenge (möglicherweise mehrere GB). WLAN wird dringend empfohlen. Fortfahren?", "Il modello verrà scaricato ora. Solo la prima volta, ciò richiede tempo e una grande quantità di dati (possibilmente diversi GB). Il Wi-Fi è vivamente consigliato. Continuare?", "现在将下载模型。仅首次会耗时并产生大量流量（可能达数 GB）。强烈建议使用 Wi-Fi。是否继续？", "이제 모델을 다운로드합니다. 최초 1회에 한해 시간이 걸리고 대용량 데이터(수 GB일 수 있음)가 발생합니다. Wi-Fi를 강력히 권장합니다. 계속할까요?");
         // ---- Hugging Face model-search dialog (family / size / quant notes, ratings, mmproj)
         e("1-bit class; tiny/fastest but experimental quality", "Classe 1 bit ; minuscule/le plus rapide mais qualité expérimentale", "Clase 1 bit; diminuto/el más rápido pero calidad experimental", "Classe 1 bit; minúsculo/mais rápido, mas qualidade experimental", "1-Bit-Klasse; winzig/am schnellsten, aber experimentelle Qualität", "Classe 1 bit; minuscolo/il più veloce ma qualità sperimentale", "1 比特级；极小/最快，但质量为实验性", "1비트급; 초소형/최속이지만 품질은 실험적");
         e("70B+", "70B+", "70B+", "70B+", "70B+", "70B+", "70B 及以上", "70B 이상");

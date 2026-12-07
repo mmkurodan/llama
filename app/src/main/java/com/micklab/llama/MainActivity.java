@@ -73,7 +73,10 @@ public class MainActivity extends Activity {
     private static final String PREF_API_PORT = "api_port";
     private static final String PREF_LOG_LEVEL = "log_level";
     private static final String PREF_SHOW_STARTUP_INSTRUCTIONS = "show_startup_instructions";
-    private static final String PREF_SHOW_API_ENABLE_PROMPT = "show_api_enable_prompt";
+    private static final String PREF_WEBUI_SPOTLIGHT_SHOWN = "webui_spotlight_shown";
+    // Notification permission: asked at least once / "notifications unavailable" notice shown once.
+    private static final String PREF_NOTIFICATION_PERMISSION_ASKED = "notification_permission_asked";
+    private static final String PREF_NOTIFICATION_NOTICE_SHOWN = "notification_unavailable_notice_shown";
     private static final String[] LEGACY_PREF_SHOW_STARTUP_INSTRUCTIONS_KEYS = {
             "show_startup_message",
             "show_quick_start"
@@ -139,6 +142,10 @@ public class MainActivity extends Activity {
     private boolean isServiceRunning = false;
     private boolean pendingApiStartAfterPermission = false;
     private boolean continueStartupDialogsAfterPermission = false;
+    // Open the Web UI once the API server (auto-started by the Web UI button) is reachable.
+    private boolean pendingOpenWebUiAfterApiStart = false;
+    private DownloadUi.ProgressPopup downloadPopup;
+    private SpotlightOverlay webUiSpotlight;
     private final AtomicInteger directGenerationSessionId = new AtomicInteger(0);
     private final ApiConnectivityProber apiProber = new ApiConnectivityProber();
     private String bestProbeUrl = null;
@@ -245,9 +252,9 @@ public class MainActivity extends Activity {
         // Initialize configuration manager
         configManager = new ConfigurationManager(this);
         
-        // Load default configuration
+        // Load the initial configuration ("default Light" when bundled, else "default")
         try {
-            currentConfig = configManager.loadConfiguration("default");
+            currentConfig = configManager.loadConfiguration(configManager.getInitialConfigName());
         } catch (IOException | JSONException e) {
             Log.e(TAG, "Failed to load default config", e);
             currentConfig = new ConfigurationManager.Configuration();
@@ -313,7 +320,10 @@ public class MainActivity extends Activity {
         if (exitButton != null) {
             exitButton.setOnClickListener(v -> confirmExitApp());
         }
-        initModelButton.setOnClickListener(v -> reinitializeModel());
+        // Re-initializing may download the model first: confirm (with sizes) before that happens.
+        initModelButton.setOnClickListener(v -> DownloadUi.confirmConfigDownloadThen(
+                this, modelManager, resolveDirectInputConfigName(), true, this::reinitializeModel));
+        downloadPopup = new DownloadUi.ProgressPopup(this, modelManager);
         viewLogButton.setOnClickListener(v -> toggleViewLog());
         clearLogButton.setOnClickListener(v -> clearLogFile());
         apiServerButton.setOnClickListener(v -> toggleApiServer());
@@ -344,38 +354,125 @@ public class MainActivity extends Activity {
         sendButton.setOnClickListener(v -> {
             final String userPrompt = promptInput.getText().toString();
             if (userPrompt == null || userPrompt.trim().isEmpty()) {
-                showToast("Please enter a prompt");
+                showToast(localizedText("プロンプトを入力してください", "Please enter a prompt"));
                 return;
             }
-            // First-run guard: if the model still needs downloading, confirm before starting
-            // (the download then happens as part of loading the configuration).
-            if (!isCurrentModelDownloaded()) {
-                confirmFirstModelDownloadThen(() -> startDirectGeneration(userPrompt));
-            } else {
-                startDirectGeneration(userPrompt);
-            }
+            // If the profile's model (or mmproj) still needs downloading, confirm first and show
+            // the sizes (the download then happens as part of loading the configuration).
+            DownloadUi.confirmConfigDownloadThen(this, modelManager, resolveDirectInputConfigName(), true,
+                    () -> startDirectGeneration(userPrompt));
         });
 
         showStartupDialogs();
     }
     
-    // True when the active configuration's model file is already on the device (or there is
-    // nothing to download). Used to gate Send / Open-in-browser behind a first-download notice.
-    private boolean isCurrentModelDownloaded() {
-        String modelReference = (currentConfig != null) ? currentConfig.modelUrl : null;
-        return modelManager == null || modelManager.isModelReferenceDownloaded(modelReference);
+    /**
+     * Web UI button: start the API/WebUI server automatically when it is not running, wait until it
+     * answers, then open the browser. (Model downloads are confirmed inside the Web UI itself.)
+     */
+    private void openWebUiWithAutoStart() {
+        if (isServiceRunning) {
+            openWebUiInBrowser();
+            return;
+        }
+        startApiServerRequestingNotifications(true);
     }
 
-    // First-run notice: downloading the default model takes time and a large amount of data.
-    private void confirmFirstModelDownloadThen(Runnable onConfirm) {
+    /**
+     * Shared start path for "Start API/WebUI" and "Open in browser". The notification permission
+     * is only for the ongoing status notification (Stop/Exit actions); the server works without it.
+     * So: ask once when the system can still show the prompt, then start the server whatever the
+     * answer. When the permission is permanently denied, start directly and explain once.
+     */
+    private void startApiServerRequestingNotifications(boolean openWebUiAfterStart) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            boolean askedBefore = prefs.getBoolean(PREF_NOTIFICATION_PERMISSION_ASKED, false);
+            if (!askedBefore || shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)) {
+                prefs.edit().putBoolean(PREF_NOTIFICATION_PERMISSION_ASKED, true).apply();
+                pendingApiStartAfterPermission = true;
+                pendingOpenWebUiAfterApiStart = openWebUiAfterStart;
+                requestNotificationPermission();
+                return;
+            }
+            // Permanently denied: the system will not show the prompt any more.
+            showNotificationsUnavailableNoticeOnce();
+        }
+        startApiServerAfterPermissionDecision(openWebUiAfterStart);
+    }
+
+    private void startApiServerAfterPermissionDecision(boolean openWebUiAfterStart) {
+        if (openWebUiAfterStart) {
+            startApiServiceAndOpenWebUi();
+        } else if (!isServiceRunning) {
+            startApiService();
+        }
+    }
+
+    /** One-time explanation of what is missing without the notification permission. */
+    private void showNotificationsUnavailableNoticeOnce() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        if (prefs.getBoolean(PREF_NOTIFICATION_NOTICE_SHOWN, false) || isFinishing() || isDestroyed()) {
+            return;
+        }
+        prefs.edit().putBoolean(PREF_NOTIFICATION_NOTICE_SHOWN, true).apply();
         new AlertDialog.Builder(this)
-                .setTitle(localizedText("モデルのダウンロード", "Download model"))
+                .setTitle(localizedText("通知がオフになっています", "Notifications are off"))
                 .setMessage(localizedText(
-                        "初回のみ、モデルのダウンロードに長時間と大容量の通信（数GBになる場合があります）が発生します。可能な限り Wi-Fi での実行を推奨します。続行しますか？",
-                        "The model will be downloaded now. The first time only, this takes time and a large amount of data (possibly several GB). Wi-Fi is strongly recommended. Continue?"))
-                .setPositiveButton(localizedText("続行", "Continue"), (d, w) -> onConfirm.run())
-                .setNegativeButton(localizedText("キャンセル", "Cancel"), null)
+                        "通知が許可されていないため、サーバー稼働中の常駐通知（停止・終了ボタン）は表示されません。API/WebUI サーバーは通常どおり動作します。停止・終了はメイン画面のボタンから行えます。通知は端末の設定からいつでも許可できます。",
+                        "Notifications are not allowed, so the ongoing server notification (with Stop/Exit) is not shown. The API/WebUI server still works normally; stop or exit it from the buttons on the main screen. You can allow notifications in the system settings at any time."))
+                .setPositiveButton("OK", null)
+                .setNeutralButton(localizedText("通知設定を開く", "Open notification settings"), (d, w) -> {
+                    try {
+                        Intent i = new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                        i.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName());
+                        startActivity(i);
+                    } catch (Exception e) {
+                        showToast(localizedText("通知設定を開けませんでした", "Could not open notification settings"));
+                    }
+                })
                 .show();
+    }
+
+    private void startApiServiceAndOpenWebUi() {
+        if (!isServiceRunning) {
+            startApiService();
+        }
+        showToast(localizedText("API/WebUI サーバーを起動しています...", "Starting the API/WebUI server..."));
+        final int port = apiPort;
+        new Thread(() -> {
+            long deadline = System.currentTimeMillis() + 15000;
+            while (System.currentTimeMillis() < deadline) {
+                if (isLocalServerReachable(port)) {
+                    break;
+                }
+                try {
+                    Thread.sleep(300);
+                } catch (InterruptedException e) {
+                    return;
+                }
+            }
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed()) {
+                    openWebUiInBrowser();
+                }
+            });
+        }, "webui-autostart").start();
+    }
+
+    private static boolean isLocalServerReachable(int port) {
+        java.net.HttpURLConnection conn = null;
+        try {
+            conn = (java.net.HttpURLConnection) new java.net.URL("http://127.0.0.1:" + port + "/api").openConnection();
+            conn.setConnectTimeout(500);
+            conn.setReadTimeout(1000);
+            return conn.getResponseCode() == 200;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
     }
 
     private void openWebUiInBrowser() {
@@ -394,7 +491,7 @@ public class MainActivity extends Activity {
 
         // Check if busy
         if (!modelManager.tryAcquire()) {
-            showToast("Model is busy processing another request");
+            showToast(localizedText("他のリクエストを処理中です", "Model is busy processing another request"));
             return;
         }
         updateSettingsButtonForBusyState();
@@ -411,7 +508,7 @@ public class MainActivity extends Activity {
                     boolean loadSuccess = modelManager.loadConfiguration(configName);
                     if (!loadSuccess) {
                         modelManager.release();
-                        showToast("Failed to load model. Please check Settings.");
+                        showToast(localizedText("モデルの読み込みに失敗しました。設定を確認してください。", "Failed to load model. Please check Settings."));
                         appendMessage("Model load failed.");
                         return;
                     }
@@ -427,7 +524,7 @@ public class MainActivity extends Activity {
                 } catch (Throwable t) {
                     modelManager.release();
                     appendException("Model load error", t);
-                    showToast("Model load error: " + t.getMessage());
+                    showToast(localizedText("モデル読み込みエラー: ", "Model load error: ") + t.getMessage());
                 }
             }).start();
             return;
@@ -499,7 +596,7 @@ public class MainActivity extends Activity {
                 chatPrompt = applyPromptTemplate(userPrompt);
             } catch (RuntimeException e) {
                 appendException("Prompt build error", e);
-                showToast("Prompt build error: " + (e.getMessage() != null ? e.getMessage() : "unknown"));
+                showToast(localizedText("プロンプト作成エラー: ", "Prompt build error: ") + (e.getMessage() != null ? e.getMessage() : "unknown"));
                 return;
             }
             if (!shouldContinueDirectGeneration(generationSessionId)) {
@@ -570,6 +667,12 @@ public class MainActivity extends Activity {
             if (!shouldContinueDirectGeneration(generationSessionId)) {
                 return;
             }
+            try {
+                // In-app chat: auto thinking budget when the profile thinks (see applyReasoningBudget).
+                modelManager.getLlama().setReasoningBudget(
+                        currentConfig != null && currentConfig.enableThinking ? -1 : -2);
+            } catch (Throwable ignored) {
+            }
             String gen = modelManager.generate(chatPrompt);
             // In-app chat is not a structured (GBNF/schema) client, so show the plain context-limit
             // notice inline; the API layer keeps returning it as a server error instead.
@@ -591,7 +694,7 @@ public class MainActivity extends Activity {
         } catch (Throwable t) {
             if (shouldContinueDirectGeneration(generationSessionId)) {
                 appendException("generate() threw", t);
-                showToast("Generate error: " + t.getMessage());
+                showToast(localizedText("生成エラー: ", "Generate error: ") + t.getMessage());
             }
         } finally {
             modelManager.getLlama().setTokenListener(null);
@@ -615,7 +718,7 @@ public class MainActivity extends Activity {
     
     private void openSettings() {
         if (modelManager != null && modelManager.isBusy()) {
-            showToast("Model is busy processing another request");
+            showToast(localizedText("他のリクエストを処理中です", "Model is busy processing another request"));
             return;
         }
         Intent intent = new Intent(this, SettingsActivity.class);
@@ -702,17 +805,17 @@ public class MainActivity extends Activity {
                 ModelManager.ForceReinitializeResult result = modelManager.forceReinitializeConfiguration(configName);
                 if (result == ModelManager.ForceReinitializeResult.SUCCESS) {
                     appendMessage("Model re-initialized successfully.");
-                    showToast("Model re-initialized successfully");
+                    showToast(localizedText("モデルを再初期化しました", "Model re-initialized successfully"));
                 } else if (result == ModelManager.ForceReinitializeResult.ALREADY_PENDING) {
                     appendMessage("Model re-initialization is already in progress.");
-                    showToast("Model re-initialization is already in progress");
+                    showToast(localizedText("モデルの再初期化は既に実行中です", "Model re-initialization is already in progress"));
                 } else {
                     appendMessage("Model re-initialization failed.");
-                    showToast("Model re-initialization failed");
+                    showToast(localizedText("モデルの再初期化に失敗しました", "Model re-initialization failed"));
                 }
             } catch (Throwable t) {
                 appendException("Model re-initialization error", t);
-                showToast("Model re-initialization error: " + (t.getMessage() != null ? t.getMessage() : "unknown"));
+                showToast(localizedText("モデル再初期化エラー: ", "Model re-initialization error: ") + (t.getMessage() != null ? t.getMessage() : "unknown"));
             } finally {
                 runOnUiThread(this::updateSettingsButtonForBusyState);
             }
@@ -761,7 +864,7 @@ public class MainActivity extends Activity {
         File appFilesDir = getAppFilesBaseDir();
         File logFile = new File(appFilesDir, "ollama.log");
         if (!logFile.exists()) {
-            showToast("Log file does not exist");
+            showToast(localizedText("ログファイルがありません", "Log file does not exist"));
             return;
         }
 
@@ -778,7 +881,7 @@ public class MainActivity extends Activity {
                 });
             } catch (IOException e) {
                 Log.e(TAG, "Failed to read log file", e);
-                showToast("Failed to read log file: " + e.getMessage());
+                showToast(localizedText("ログファイルの読み込みに失敗しました: ", "Failed to read log file: ") + e.getMessage());
             }
         }).start();
     }
@@ -1083,15 +1186,9 @@ public class MainActivity extends Activity {
             webChatTitle.setText(localizedText("Web AI チャット", "Web AI Chat"));
         }
         openWebUiButton.setText(localizedText("ブラウザで開く", "Open in browser"));
-        openWebUiButton.setOnClickListener(v -> {
-            // The WebUI downloads the model on the first chat message; warn up front if the
-            // default model is not on the device yet, then just open the browser.
-            if (!isCurrentModelDownloaded()) {
-                confirmFirstModelDownloadThen(this::openWebUiInBrowser);
-            } else {
-                openWebUiInBrowser();
-            }
-        });
+        // Starts the API/WebUI server automatically when needed; the Web UI itself asks before any
+        // model download (with the size) and shows the progress.
+        openWebUiButton.setOnClickListener(v -> openWebUiWithAutoStart());
         updateWebUiUrl();
     }
 
@@ -1099,8 +1196,8 @@ public class MainActivity extends Activity {
         if (openWebUiButton == null) {
             return;
         }
-        // The Web UI is only reachable while the server is running.
-        openWebUiButton.setEnabled(isServiceRunning);
+        // Always enabled: pressing it starts the server automatically when it is not running.
+        openWebUiButton.setEnabled(true);
     }
 
     private String buildWebUiUrl() {
@@ -1150,7 +1247,7 @@ public class MainActivity extends Activity {
         });
     }
 
-    /** Collapsible processing-status/log section header toggle (expanded by default). */
+    /** Collapsible processing-status/log section header toggle (collapsed by default). */
     private void setupProcessingSectionToggle() {
         if (processingSectionLabel == null || processingSectionContent == null) {
             return;
@@ -1524,6 +1621,7 @@ public class MainActivity extends Activity {
     private void showStartupInstructionsIfNeeded() {
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         if (!shouldShowStartupInstructions(prefs)) {
+            showWebUiSpotlightIfNeeded();
             return;
         }
 
@@ -1554,85 +1652,50 @@ public class MainActivity extends Activity {
                     if (doNotShowAgainCheckBox.isChecked()) {
                         prefs.edit().putBoolean(PREF_SHOW_STARTUP_INSTRUCTIONS, false).apply();
                     }
+                    showWebUiSpotlightIfNeeded();
                 })
                 .show();
+    }
+
+    /**
+     * First launch only: dim everything except the Web AI Chat card and point at it ("tap here").
+     * Tapping the card opens the Web UI; tapping elsewhere just closes the hint.
+     */
+    private void showWebUiSpotlightIfNeeded() {
+        final SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        if (prefs.getBoolean(PREF_WEBUI_SPOTLIGHT_SHOWN, false) || webChatTitle == null
+                || !(webChatTitle.getParent() instanceof View)) {
+            return;
+        }
+        final View card = (View) webChatTitle.getParent();
+        if (mainScrollView != null) {
+            mainScrollView.scrollTo(0, 0);
+        }
+        card.post(() -> {
+            if (isFinishing() || isDestroyed() || card.getWidth() == 0) {
+                return;
+            }
+            prefs.edit().putBoolean(PREF_WEBUI_SPOTLIGHT_SHOWN, true).apply();
+            webUiSpotlight = SpotlightOverlay.show(this, card,
+                    localizedText("ここをタップして Web AI チャットを始めましょう",
+                            "Tap here to start the Web AI Chat"),
+                    this::openWebUiWithAutoStart,
+                    () -> webUiSpotlight = null);
+        });
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (webUiSpotlight != null && webUiSpotlight.isShowing()) {
+            webUiSpotlight.dismiss();
+            return;
+        }
+        super.onBackPressed();
     }
 
     private void showStartupDialogs() {
-        showApiEnablePromptIfNeeded();
-    }
-
-    private boolean shouldShowApiEnablePrompt(SharedPreferences prefs) {
-        if (prefs.contains(PREF_SHOW_API_ENABLE_PROMPT)) {
-            return prefs.getBoolean(PREF_SHOW_API_ENABLE_PROMPT, true);
-        }
-        return true;
-    }
-
-    private void showApiEnablePromptIfNeeded() {
-        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        if (!shouldShowApiEnablePrompt(prefs)) {
-            continueStartupDialogsAfterApiPrompt();
-            return;
-        }
-
-        if (isServiceRunning) {
-            continueStartupDialogsAfterApiPrompt();
-            return;
-        }
-
-        String message = localizedText(
-                "ローカルAPI/WebUIサーバーを有効化しますか？\n\n有効化すると、この端末や同一ローカルネットワークから API と WebUI を利用できます。WebUIはブラウザで http://<端末IP>:",
-                "Enable the local API/WebUI server?\n\nIf enabled, the API and WebUI can be used from this device or the same local network. The WebUI is available in a browser at http://<device-ip>:")
-                + apiPort
-                + localizedText(
-                "/ から開けます。後からメイン画面でも切り替えられます。",
-                "/ . You can also change this later from the main screen.");
-
-        TextView messageView = new TextView(this);
-        messageView.setText(message);
-        messageView.setTextSize(14f);
-        messageView.setLineSpacing(0f, 1.1f);
-
-        CheckBox doNotShowAgainCheckBox = new CheckBox(this);
-        doNotShowAgainCheckBox.setText(localizedText("次回以降は表示しない", "Don't show next time"));
-        doNotShowAgainCheckBox.setPadding(0, 24, 0, 0);
-
-        LinearLayout dialogContentLayout = new LinearLayout(this);
-        dialogContentLayout.setOrientation(LinearLayout.VERTICAL);
-        dialogContentLayout.setPadding(48, 32, 48, 16);
-        dialogContentLayout.addView(messageView);
-        dialogContentLayout.addView(doNotShowAgainCheckBox);
-
-        ScrollView dialogScrollView = new ScrollView(this);
-        dialogScrollView.setFillViewport(true);
-        dialogScrollView.addView(dialogContentLayout);
-
-        new AlertDialog.Builder(this)
-                .setTitle(localizedText("API/WebUI有効化", "Enable API/WebUI"))
-                .setView(dialogScrollView)
-                .setCancelable(false)
-                .setPositiveButton(localizedText("有効化", "Enable"), (dialog, which) -> {
-                    if (doNotShowAgainCheckBox.isChecked()) {
-                        prefs.edit().putBoolean(PREF_SHOW_API_ENABLE_PROMPT, false).apply();
-                    }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-                            && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                        pendingApiStartAfterPermission = true;
-                        continueStartupDialogsAfterPermission = true;
-                        requestNotificationPermission();
-                        return;
-                    }
-                    startApiService();
-                    continueStartupDialogsAfterApiPrompt();
-                })
-                .setNegativeButton(localizedText("今回は無効", "Not now"), (dialog, which) -> {
-                    if (doNotShowAgainCheckBox.isChecked()) {
-                        prefs.edit().putBoolean(PREF_SHOW_API_ENABLE_PROMPT, false).apply();
-                    }
-                    continueStartupDialogsAfterApiPrompt();
-                })
-                .show();
+        // No "enable API/WebUI?" prompt any more: the Web UI button starts the server on demand.
+        continueStartupDialogsAfterApiPrompt();
     }
 
     private void continueStartupDialogsAfterApiPrompt() {
@@ -1666,22 +1729,136 @@ public class MainActivity extends Activity {
 
         clearPendingModelLoadMarker();
 
-        String message = describeInterruptedLoadCause(DiagnosticsLogger.getLastExitSummary(this))
+        // The exit of the process that was loading, not simply the latest exit: a watchdog restart
+        // or recycle may have ended later processes before the UI was opened.
+        DiagnosticsLogger.ExitSummary exit =
+                DiagnosticsLogger.getExitSummarySince(this, pendingLoad.getCreatedAtMs());
+        final boolean gpuLoad = pendingLoad.wasGpuLoad();
+        final String configName = pendingLoad.getConfigName().trim();
+        final boolean canRetry = gpuLoad && !configName.isEmpty();
+
+        String message = describeInterruptedLoadCause(exit)
+                + describeGpuContextForInterruptedLoad(exit, pendingLoad)
                 + localizedText("\n\nプロファイル: ", "\n\nProfile: ")
                 + profileName
                 + localizedText("\nモデル: ", "\nModel: ")
                 + modelName
-                + localizedText(
+                + localizedText("\nバックエンド: ", "\nBackend: ")
+                + describeBackendOfPendingLoad(pendingLoad)
+                + localizedText("\n終了理由: ", "\nExit reason: ")
+                + describeExitTechnical(exit)
+                + (canRetry
+                ? localizedText(
+                "\n\n自動では再試行しません。下のボタンで GPU のまま再試行できます。",
+                "\n\nNo automatic retry was performed. You can retry on GPU with the buttons below.")
+                : localizedText(
                 "\n\n再試行は行いません。必要な場合は Settings から改めて Load Model を実行してください。",
-                "\n\nNo automatic retry was performed. If needed, load the model again from Settings.");
+                "\n\nNo automatic retry was performed. If needed, load the model again from Settings."));
 
-        new AlertDialog.Builder(this)
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
                 .setTitle(localizedText("中断されたモデルロード", "Interrupted Model Load"))
                 .setMessage(message)
                 .setCancelable(false)
-                .setPositiveButton("OK", (dialog, which) -> showStartupInstructionsIfNeeded())
-                .show();
+                .setPositiveButton("OK", (dialog, which) -> showStartupInstructionsIfNeeded());
+        if (canRetry) {
+            builder.setNeutralButton(localizedText("GPUで再試行", "Retry on GPU"),
+                    (dialog, which) -> retryInterruptedLoad(configName, false));
+            builder.setNegativeButton(localizedText("GPU層を減らして再試行", "Fewer GPU layers"),
+                    (dialog, which) -> retryInterruptedLoad(configName, true));
+        }
+        builder.show();
         return true;
+    }
+
+    /** Backend/GPU-layer summary of the interrupted load, for the recovery dialog. */
+    private String describeBackendOfPendingLoad(PendingModelLoadStore.PendingLoad load) {
+        if (load.getBackendType() < 0) {
+            return localizedText("不明", "Unknown");
+        }
+        if (load.getBackendType() == ConfigurationManager.Configuration.BACKEND_CPU) {
+            return "CPU";
+        }
+        int layers = load.getGpuLayers();
+        String layerText = layers == PendingModelLoadStore.UNKNOWN_LAYERS ? "?"
+                : (layers < 0 ? localizedText("全層", "all") : String.valueOf(layers));
+        return "GPU (OpenCL), " + localizedText("GPU層: ", "GPU layers: ") + layerText;
+    }
+
+    /** Raw ApplicationExitInfo data so a user report pins the cause (MemoryLimiter / exit(1) / SIGSEGV). */
+    private String describeExitTechnical(DiagnosticsLogger.ExitSummary exit) {
+        if (exit.reason == DiagnosticsLogger.EXIT_REASON_UNAVAILABLE) {
+            return localizedText("取得できません", "unavailable");
+        }
+        StringBuilder sb = new StringBuilder(DiagnosticsLogger.exitReasonName(exit.reason))
+                .append(" status=").append(exit.status);
+        if (!exit.description.trim().isEmpty()) {
+            sb.append(" (").append(exit.description.trim()).append(")");
+        }
+        if (exit.rssBytes > 0) {
+            sb.append(" RSS≈").append(formatMb(exit.rssBytes));
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Extra sentence for GPU loads: separates an Android per-app memory limit kill, a native abort
+     * during GPU initialization, and a GPU-driver crash, which need different actions.
+     */
+    private String describeGpuContextForInterruptedLoad(DiagnosticsLogger.ExitSummary exit,
+                                                        PendingModelLoadStore.PendingLoad load) {
+        if (exit.description.contains("MemoryLimiter")) {
+            return localizedText(
+                    "\n\nAndroid のアプリ別メモリ上限 (MemoryLimiter) により終了しました。コンテキスト長 (n_ctx) を下げるか、GPU オフロードを増やすとアプリ側のメモリ使用量が減ります。",
+                    "\n\nAndroid's per-app memory limit (MemoryLimiter) ended the process. Lowering the context length (n_ctx) or offloading more to the GPU reduces the app's own memory use.");
+        }
+        if (!load.wasGpuLoad()) {
+            return "";
+        }
+        if (exit.reason == ApplicationExitInfo.REASON_EXIT_SELF && exit.status != 0) {
+            return localizedText(
+                    "\n\nGPU 初期化中にネイティブライブラリが終了しました（GPU ドライバがカーネルをコンパイルできなかった可能性があります）。このバージョンではその場合も終了せず、該当処理のみ CPU で実行するため、GPU のまま再試行してください。",
+                    "\n\nThe native library exited during GPU initialization (the GPU driver may have failed to compile a kernel). This version no longer exits in that case and runs only the affected operations on CPU, so please retry on GPU.");
+        }
+        boolean nativeCrash = exit.reason == ApplicationExitInfo.REASON_CRASH_NATIVE
+                || (exit.reason == ApplicationExitInfo.REASON_SIGNALED
+                && (exit.status == 6 || exit.status == 11 || exit.status == 7 || exit.status == 4));
+        if (nativeCrash) {
+            return localizedText(
+                    "\n\nGPU 使用中のネイティブクラッシュです。GPU ドライバ内で発生した可能性があります。GPU のまま再試行するか、GPU 層を減らして再試行してください。続く場合はログ（Log Settings → MAX DEBUG → View Log → Download）を送っていただけると助かります。",
+                    "\n\nThis was a native crash while using the GPU, possibly inside the GPU driver. Retry on GPU, or retry with fewer GPU layers. If it keeps happening, please send the log (Log Settings → MAX DEBUG → View Log → Download).");
+        }
+        return "";
+    }
+
+    /** Re-runs the interrupted load on GPU, optionally halving the GPU offload layers first. */
+    private void retryInterruptedLoad(String configName, boolean fewerGpuLayers) {
+        showStartupInstructionsIfNeeded();
+        new Thread(() -> {
+            try {
+                if (fewerGpuLayers) {
+                    ConfigurationManager.Configuration cfg = configManager.loadConfiguration(configName);
+                    int before = cfg.gpuOffloadLayers;
+                    cfg.gpuOffloadLayers = before < 0 ? 20 : Math.max(1, before / 2);
+                    configManager.saveConfiguration(cfg);
+                    appendMessage("GPU layers: " + (before < 0 ? "all" : String.valueOf(before))
+                            + " -> " + cfg.gpuOffloadLayers + " (" + configName + ")");
+                }
+                appendMessage("Retrying model load on GPU: " + configName);
+                boolean ok = modelManager.loadConfiguration(configName);
+                if (ok) {
+                    appendMessage("Model loaded: " + configName);
+                } else {
+                    showToast(localizedText("モデルの読み込みに失敗しました。設定を確認してください。",
+                            "Failed to load model. Please check Settings."));
+                    appendMessage("Model load failed.");
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "Retry of interrupted load failed", e);
+                appendMessage("Retry failed: " + e.getMessage());
+            } finally {
+                runOnUiThread(this::updateSettingsButtonForBusyState);
+            }
+        }, "interrupted-load-retry").start();
     }
 
     private void showUnreadablePendingLoadDialog() {
@@ -1742,6 +1919,12 @@ public class MainActivity extends Activity {
             }
             return base;
         }
+        if (reason == ApplicationExitInfo.REASON_EXIT_SELF && exit.status != 0) {
+            // exit(N) from native code (e.g. ggml aborting on a GPU kernel compile error) — not a user stop.
+            return localizedText(
+                    "前回のモデルロードは、ネイティブライブラリの異常終了（終了コード " + exit.status + "）により中断されました。",
+                    "The previous model load was interrupted because the native library exited abnormally (exit code " + exit.status + ").");
+        }
         if (reason == ApplicationExitInfo.REASON_USER_REQUESTED
                 || reason == ApplicationExitInfo.REASON_USER_STOPPED
                 || reason == ApplicationExitInfo.REASON_EXIT_SELF
@@ -1784,7 +1967,7 @@ public class MainActivity extends Activity {
                     content = readDisplayLogContent(appFilesDir);
                 } catch (IOException e) {
                     Log.e(TAG, "Failed to read log file", e);
-                    showToast("Failed to read log file: " + e.getMessage());
+                    showToast(localizedText("ログファイルの読み込みに失敗しました: ", "Failed to read log file: ") + e.getMessage());
                     return;
                 }
             }
@@ -1796,7 +1979,7 @@ public class MainActivity extends Activity {
                     content = readDisplayLogContent(appFilesDir);
                 } catch (IOException e) {
                     Log.e(TAG, "Failed to read log file", e);
-                    showToast("Failed to read log file: " + e.getMessage());
+                    showToast(localizedText("ログファイルの読み込みに失敗しました: ", "Failed to read log file: ") + e.getMessage());
                     return;
                 }
             } else {
@@ -1809,10 +1992,15 @@ public class MainActivity extends Activity {
         }
 
         if (content == null || content.trim().isEmpty()) {
-            showToast("No log or response content to download");
+            showToast(localizedText("ダウンロードするログや応答がありません", "No log or response content to download"));
             return;
         }
 
+        if ("ollama-log.txt".equals(suggestedFilename)) {
+            // Saved logs go to bug reports: start them with app version + device/OS/power state.
+            content = DiagnosticsLogger.buildEnvironmentReport(this) + "\n" + content;
+            suggestedFilename = "ollama-log-" + BuildConfig.VERSION_NAME + ".txt";
+        }
         pendingLogDownloadContent = content;
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
@@ -1829,26 +2017,26 @@ public class MainActivity extends Activity {
         Uri destinationUri = data.getData();
         if (destinationUri == null) {
             pendingLogDownloadContent = null;
-            showToast("No destination selected");
+            showToast(localizedText("保存先が選択されていません", "No destination selected"));
             return;
         }
         String content = pendingLogDownloadContent;
         pendingLogDownloadContent = null;
         if (content == null || content.isEmpty()) {
-            showToast("No log content to save");
+            showToast(localizedText("保存するログがありません", "No log content to save"));
             return;
         }
         try (OutputStream outputStream = getContentResolver().openOutputStream(destinationUri)) {
             if (outputStream == null) {
-                showToast("Failed to open destination");
+                showToast(localizedText("保存先を開けませんでした", "Failed to open destination"));
                 return;
             }
             outputStream.write(content.getBytes(StandardCharsets.UTF_8));
             outputStream.flush();
-            showToast("Log saved");
+            showToast(localizedText("ログを保存しました", "Log saved"));
         } catch (IOException | SecurityException e) {
             Log.e(TAG, "Failed to save log file", e);
-            showToast("Failed to save log file: " + e.getMessage());
+            showToast(localizedText("ログファイルの保存に失敗しました: ", "Failed to save log file: ") + e.getMessage());
         }
     }
     
@@ -1891,16 +2079,8 @@ public class MainActivity extends Activity {
         if (isServiceRunning) {
             stopApiService();
         } else {
-            // Check notification permission before starting service
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                    pendingApiStartAfterPermission = true;
-                    showToast("Notification permission required for background service");
-                    requestNotificationPermission();
-                    return;
-                }
-            }
-            startApiService();
+            // Same behaviour as the Web UI button: ask for notifications, but start regardless.
+            startApiServerRequestingNotifications(false);
         }
     }
     
@@ -1919,13 +2099,20 @@ public class MainActivity extends Activity {
             boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
             if (granted) {
                 appendMessage("Notification permission granted");
-                if (pendingApiStartAfterPermission && !isServiceRunning) {
-                    startApiService();
-                }
             } else {
-                appendMessage("Notification permission denied - background service may not show notifications");
+                appendMessage("Notification permission denied - server runs without its status notification");
             }
-            pendingApiStartAfterPermission = false;
+            if (pendingApiStartAfterPermission) {
+                // Start the server whatever the answer: the service still runs without the
+                // permission, only its ongoing notification is hidden.
+                boolean openWebUi = pendingOpenWebUiAfterApiStart;
+                pendingApiStartAfterPermission = false;
+                pendingOpenWebUiAfterApiStart = false;
+                startApiServerAfterPermissionDecision(openWebUi);
+                if (!granted) {
+                    showNotificationsUnavailableNoticeOnce();
+                }
+            }
             if (continueStartupDialogsAfterPermission) {
                 continueStartupDialogsAfterPermission = false;
                 continueStartupDialogsAfterApiPrompt();
@@ -2135,7 +2322,13 @@ public class MainActivity extends Activity {
         filter.addAction(OllamaForegroundService.ACTION_LOG);
         filter.addAction(OllamaForegroundService.ACTION_STATUS_CHANGED);
         filter.addAction(OllamaForegroundService.ACTION_APP_EXITING);
-        registerReceiver(serviceReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        // The (receiver, filter, flags) overload is API 26+: calling it on Android 7.x (minSdk 24)
+        // throws NoSuchMethodError in onResume. Before API 33 the flag is not enforced anyway.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            registerReceiver(serviceReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(serviceReceiver, filter);
+        }
         
         // Update service status when returning to the activity
         isServiceRunning = isServiceRunning(OllamaForegroundService.class);
@@ -2144,11 +2337,17 @@ public class MainActivity extends Activity {
         updateSettingsButtonForBusyState();
         busyStateHandler.post(busyStateUpdater);
         busyStateHandler.post(statsUpdater);
+        if (downloadPopup != null) {
+            downloadPopup.start();
+        }
     }
     
     @Override
     protected void onPause() {
         super.onPause();
+        if (downloadPopup != null) {
+            downloadPopup.stop();
+        }
         // Unregister broadcast receiver
         try {
             unregisterReceiver(serviceReceiver);

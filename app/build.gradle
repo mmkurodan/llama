@@ -71,6 +71,13 @@ android {
 
     ndkVersion "27.2.12479018"
 
+    // Calling an API above minSdk without an SDK_INT guard crashes on older Android with
+    // NoSuchMethodError (Play crash 2026.12.04.0654: URLDecoder.decode(String, Charset) is API 33).
+    // Make NewApi fatal so lintVitalRelease (part of assembleRelease) fails the build instead.
+    lint {
+        fatal 'NewApi'
+    }
+
     // GPU プラグイン libggml-opencl.so は dlopen で nativeLibraryDir から読み込むため、
     // APK 内に圧縮格納せず必ず展開する (extractNativeLibs=true 相当)。
     packaging {

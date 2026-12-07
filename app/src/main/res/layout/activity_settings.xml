@@ -256,6 +256,45 @@
             </LinearLayout>
         </LinearLayout>
 
+        <!-- Fast Embed: collapsible subsection (default=closed), same pattern as LoRA -->
+        <TextView
+            android:id="@+id/embedSectionHeader"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="▶ 高速埋め込みモデル（タップで開く）"
+            android:textStyle="bold"
+            android:textSize="16sp"
+            android:paddingTop="12dp"
+            android:paddingBottom="6dp" />
+
+        <LinearLayout
+            android:id="@+id/embedSectionBody"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <Switch
+                android:id="@+id/embedEnableSwitch"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Enable"
+                android:paddingBottom="6dp" />
+
+            <TextView
+                android:id="@+id/embedModelLabel"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="埋め込みモデル:"
+                android:paddingTop="2dp" />
+
+            <Spinner
+                android:id="@+id/residentEmbeddingSpinner"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp" />
+        </LinearLayout>
+
         <!-- Model Management Section -->
         <TextView
             android:id="@+id/modelManagementHeader"
@@ -528,6 +567,29 @@
 
             <Switch
                 android:id="@+id/gpuEnabledSwitch"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:checked="false" />
+        </LinearLayout>
+
+        <!-- Vision encoder (multimodal projector) on GPU. Default OFF = CPU (active when GPU is enabled) -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical"
+            android:paddingTop="4dp"
+            android:paddingBottom="4dp">
+
+            <TextView
+                android:id="@+id/visionEncoderGpuLabel"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Vision Encoder on GPU:" />
+
+            <Switch
+                android:id="@+id/visionEncoderGpuSwitch"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:checked="false" />

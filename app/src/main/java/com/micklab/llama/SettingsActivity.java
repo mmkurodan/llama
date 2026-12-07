@@ -178,6 +178,9 @@ public class SettingsActivity extends Activity {
     private Switch nCtxAutoExpandSwitch;
     // Compute backend (backendType is derived from this switch; off = CPU, on = GPU)
     private Switch  gpuEnabledSwitch;
+    // Vision encoder (mtmd projector) on GPU. Default OFF = CPU; only effective while the GPU is enabled.
+    private Switch  visionEncoderGpuSwitch;
+    private TextView visionEncoderGpuLabel;
 
     // New prompt settings
     private EditText systemPromptInput;
@@ -205,6 +208,10 @@ public class SettingsActivity extends Activity {
     private Spinner languageSpinner;
     private Switch darkModeSwitch;
     private Spinner logLevelSpinner;
+    private Switch embedEnableSwitch;
+    private Spinner residentEmbeddingSpinner;
+    // Config names backing residentEmbeddingSpinner, aligned to spinner positions (no Off entry).
+    private final List<String> residentEmbeddingConfigNames = new ArrayList<>();
     private Button licenseButton;
     private Button documentsButton;
     private Button saveConfigButton;
@@ -258,6 +265,24 @@ public class SettingsActivity extends Activity {
         }
     };
     private volatile int lastDownloadProgress = 0;
+    private DownloadUi.ProgressPopup downloadPopup;
+    /** Pending downloads (with sizes) resolved for the model action currently being confirmed. */
+    private java.util.List<ModelManager.PendingDownload> lastPendingDownloads = new java.util.ArrayList<>();
+    private final ModelManager.DownloadStateListener inlineDownloadListener = state -> {
+        if (!state.active) {
+            return;
+        }
+        int percent = state.percent;
+        if (percent == lastDownloadProgress) {
+            return;
+        }
+        lastDownloadProgress = percent;
+        runOnUiThread(() -> {
+            modelProgressBar.setIndeterminate(false);
+            modelProgressBar.setProgress(percent);
+            modelFileInfo.setText(localizedText("モデルをダウンロード中... ", "Downloading model... ") + percent + "%");
+        });
+    };
     private ConnectivityManager connectivityManager;
     private boolean networkCallbackRegistered = false;
 
@@ -306,23 +331,15 @@ public class SettingsActivity extends Activity {
 
         // Register download progress listener after views are initialized to avoid NPE if native
         // code emits progress immediately.
-        modelManager.getLlama().setDownloadProgressListener(percent -> {
-            if (percent == lastDownloadProgress) {
-                return;
-            }
-            lastDownloadProgress = percent;
-            runOnUiThread(() -> {
-                modelProgressBar.setProgress(percent);
-                modelFileInfo.setText(localizedText("モデルをダウンロード中... ", "Downloading model... ") + percent + "%");
-            });
-        });
+        modelManager.addDownloadStateListener(inlineDownloadListener);
+        downloadPopup = new DownloadUi.ProgressPopup(this, modelManager);
         
         loadConfigList();
         
         // Load configuration from intent or default
         String configName = getIntent().getStringExtra(EXTRA_CONFIG_NAME);
         if (configName == null || configName.isEmpty()) {
-            configName = "default";
+            configName = configManager.getInitialConfigName();
         }
         loadConfigurationByName(configName);
     }
@@ -353,6 +370,7 @@ public class SettingsActivity extends Activity {
             });
         }
         updateLoraAdapterInfoDisplay(); // 選択中のアダプタを表示に反映
+        setupResidentEmbeddingSpinner();
         mtpModelButton = findViewById(R.id.mtpModelButton);
         mtpEnableToggle = findViewById(R.id.mtpEnableToggle);
         mtpNDraftInput = findViewById(R.id.mtpNDraftInput);
@@ -444,6 +462,8 @@ public class SettingsActivity extends Activity {
         };
         if (gpuEnabledSwitch != null) gpuEnabledSwitch.setOnCheckedChangeListener(backendToggleListener);
 
+        visionEncoderGpuSwitch = findViewById(R.id.visionEncoderGpuSwitch);
+        visionEncoderGpuLabel = findViewById(R.id.visionEncoderGpuLabel);
         gpuLayersSeekBar = findViewById(R.id.gpuLayersSeekBar);
         gpuLayersValue = findViewById(R.id.gpuLayersValue);
         gpuLayersSeekBar.setMax(40);
@@ -603,7 +623,7 @@ public class SettingsActivity extends Activity {
         setupLanguageSpinner();
         setupDarkModeSwitch();
         setupLogLevelSpinner(savedLogLevel);
-        
+
         saveConfigButton = findViewById(R.id.saveConfigButton);
         loadConfigButton = findViewById(R.id.loadConfigButton);
         deleteConfigButton = findViewById(R.id.deleteConfigButton);
@@ -770,6 +790,9 @@ public class SettingsActivity extends Activity {
 
         if (gpuLayersSeekBar != null) gpuLayersSeekBar.setEnabled(offloadActive);
         if (gpuLayersValue   != null) gpuLayersValue.setEnabled(offloadActive);
+        // Vision エンコーダの GPU 実行は GPU 有効時のみ意味がある（OFF のときは常に CPU）。
+        if (visionEncoderGpuSwitch != null) visionEncoderGpuSwitch.setEnabled(offloadActive);
+        if (visionEncoderGpuLabel  != null) visionEncoderGpuLabel.setEnabled(offloadActive);
     }
 
     private void openDocuments() {
@@ -954,6 +977,12 @@ public class SettingsActivity extends Activity {
     private String settingsTextJa(String text) {
         switch (text) {
             case "Configuration Management": return "設定管理";
+            case "GGUF Generator Link": return "GGUF 生成ツールへのリンク";
+            case "MTP speculative decoding (experimental)": return "MTP 投機的デコード（実験的）";
+            case "n_draft:": return "n_draft:";
+            case "MTP draft model (default: own head)": return "MTP ドラフトモデル（既定: 自身のヘッド）";
+            case "Enable": return "有効";
+            case "Recycle interval (min):": return "再起動の間隔（分）:";
             case "Display Language": return "表示言語";
             case "Dark Mode": return "ダークモード";
             case "Profile:": return "プロファイル:";
@@ -997,6 +1026,7 @@ public class SettingsActivity extends Activity {
             case "Compute Backend (off = CPU):": return "計算バックエンド (OFF = CPU):";
             case "GPU (OpenCL/Adreno) Enabled:": return "GPU (OpenCL/Adreno) 有効:";
             case "Offload Layers (GPU):": return "オフロード層 (GPU):";
+            case "Vision Encoder on GPU:": return "Vision エンコーダを GPU で実行:";
             case "Temperature (temp):": return "温度 (temp):";
             case "Top-p (top_p):": return "Top-p (top_p):";
             case "Top-k (top_k):": return "Top-k (top_k):";
@@ -1283,6 +1313,115 @@ public class SettingsActivity extends Activity {
         });
     }
 
+    private static final String DEFAULT_EMBED_CONFIG = "default embed";
+
+    /**
+     * Wire up the collapsible "Fast Embed" subsection in the Model Loading section.
+     * Toggle enable/disable; spinner selects the resident config (defaults to "default embed").
+     */
+    private void setupResidentEmbeddingSpinner() {
+        // Collapsible section header
+        final TextView embedSectionHeader = findViewById(R.id.embedSectionHeader);
+        final View embedSectionBody = findViewById(R.id.embedSectionBody);
+        if (embedSectionHeader != null && embedSectionBody != null) {
+            embedSectionHeader.setText("▶ " + localizedText("高速埋め込みモデル", "Fast Embed model")
+                    + localizedText("（タップで開く）", " (tap to open)"));
+            embedSectionHeader.setOnClickListener(v -> {
+                boolean open = embedSectionBody.getVisibility() == View.VISIBLE;
+                embedSectionBody.setVisibility(open ? View.GONE : View.VISIBLE);
+                embedSectionHeader.setText((open ? "▶ " : "▼ ")
+                        + localizedText("高速埋め込みモデル", "Fast Embed model")
+                        + (open ? localizedText("（タップで開く）", " (tap to open)") : ""));
+            });
+        }
+
+        embedEnableSwitch = findViewById(R.id.embedEnableSwitch);
+        residentEmbeddingSpinner = findViewById(R.id.residentEmbeddingSpinner);
+        if (residentEmbeddingSpinner == null) {
+            return;
+        }
+
+        TextView modelLabel = findViewById(R.id.embedModelLabel);
+        if (modelLabel != null) {
+            modelLabel.setText(localizedText("埋め込みモデル:", "Embedding model:"));
+        }
+
+        // Build spinner entries from available configs
+        residentEmbeddingConfigNames.clear();
+        List<String> labels = new ArrayList<>();
+        try {
+            for (String name : configManager.listConfigurations()) {
+                residentEmbeddingConfigNames.add(name);
+                labels.add(name);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to list configurations for resident embedding spinner", t);
+        }
+
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(
+                this, android.R.layout.simple_spinner_item, labels);
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        residentEmbeddingSpinner.setAdapter(adapter);
+
+        String current = modelManager.getResidentEmbeddingConfigName();
+        boolean enabled = current != null;
+
+        // Default to "default embed" when no config is set
+        if (!enabled) {
+            int defaultIdx = residentEmbeddingConfigNames.indexOf(DEFAULT_EMBED_CONFIG);
+            residentEmbeddingSpinner.setSelection(Math.max(0, defaultIdx), false);
+        } else {
+            int idx = residentEmbeddingConfigNames.indexOf(current);
+            residentEmbeddingSpinner.setSelection(Math.max(0, idx), false);
+        }
+        residentEmbeddingSpinner.setEnabled(enabled);
+        residentEmbeddingSpinner.setAlpha(enabled ? 1.0f : 0.4f);
+
+        if (embedEnableSwitch != null) {
+            embedEnableSwitch.setText(localizedText("有効", "Enable"));
+            embedEnableSwitch.setChecked(enabled);
+            embedEnableSwitch.setOnCheckedChangeListener((btn, checked) -> {
+                residentEmbeddingSpinner.setEnabled(checked);
+                residentEmbeddingSpinner.setAlpha(checked ? 1.0f : 0.4f);
+                if (!checked) {
+                    modelManager.setResidentEmbeddingConfigName(null);
+                    showToast(localizedText("高速埋め込みを無効にしました", "Fast embed disabled"));
+                } else {
+                    int pos = residentEmbeddingSpinner.getSelectedItemPosition();
+                    if (pos >= 0 && pos < residentEmbeddingConfigNames.size()) {
+                        String chosen = residentEmbeddingConfigNames.get(pos);
+                        modelManager.setResidentEmbeddingConfigName(chosen);
+                        showToast(localizedText("高速埋め込みを有効にしました: ", "Fast embed enabled: ") + chosen);
+                    }
+                }
+            });
+        }
+
+        residentEmbeddingSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, android.view.View view, int position, long id) {
+                if (!residentEmbeddingSpinner.isEnabled()) {
+                    return;
+                }
+                if (position < 0 || position >= residentEmbeddingConfigNames.size()) {
+                    return;
+                }
+                String chosen = residentEmbeddingConfigNames.get(position);
+                String existing = modelManager.getResidentEmbeddingConfigName();
+                if (java.util.Objects.equals(chosen, existing)) {
+                    return;
+                }
+                modelManager.setResidentEmbeddingConfigName(chosen);
+                showToast(localizedText("埋め込みモデルを設定しました: ", "Embedding model set: ") + chosen);
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+                // No-op
+            }
+        });
+    }
+
     private void setupDarkModeSwitch() {
         if (darkModeSwitch == null) {
             return;
@@ -1523,6 +1662,7 @@ public class SettingsActivity extends Activity {
         // Compute backend: backendType を GPU トグルへ分解 (GPU=ON, それ以外=OFF=CPU)
         boolean gpuOn = (config.backendType == ConfigurationManager.Configuration.BACKEND_GPU);
         if (gpuEnabledSwitch != null) gpuEnabledSwitch.setChecked(gpuOn);
+        if (visionEncoderGpuSwitch != null) visionEncoderGpuSwitch.setChecked(config.visionEncoderGpu);
         updateBackendDependentUi();
 
         // GPU stabilization
@@ -1778,6 +1918,9 @@ public class SettingsActivity extends Activity {
         config.enableThinking = enableThinkingSwitch.isChecked();
         if (useMmapSwitch != null) {
             config.useMmap = useMmapSwitch.isChecked();
+        }
+        if (visionEncoderGpuSwitch != null) {
+            config.visionEncoderGpu = visionEncoderGpuSwitch.isChecked();
         }
 
         // Compute backend: GPU トグルから backendType を導出 (OFF = CPU)
@@ -3082,6 +3225,23 @@ public class SettingsActivity extends Activity {
             showToast(localizedText("他のリクエストを処理中です", "Model is busy processing another request"));
             return;
         }
+        final String confirmUrl = projector.getDownloadUrl();
+        new Thread(() -> {
+            ModelManager.PendingDownload pd = new ModelManager.PendingDownload(projector.getFilename(), confirmUrl, true);
+            pd.sizeBytes = modelManager.fetchRemoteSize(confirmUrl);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                DownloadUi.showConfirmDialog(this, java.util.Collections.singletonList(pd),
+                        () -> startProjectorFileDownload(projector), null);
+            });
+        }, "mmproj-size-check").start();
+    }
+
+    private void startProjectorFileDownload(HuggingFaceApiClient.GgufFileInfo projector) {
+        if (modelManager.isBusy()) {
+            showToast(localizedText("他のリクエストを処理中です", "Model is busy processing another request"));
+            return;
+        }
         final String url = projector.getDownloadUrl();
         final String pairedModelUrl = modelUrlInput != null ? modelUrlInput.getText().toString().trim() : "";
         modelFileInfo.setText(localizedText("mmproj をダウンロード中: ", "Downloading mmproj: ")
@@ -3851,7 +4011,11 @@ public class SettingsActivity extends Activity {
     private void startModelAction(boolean loadAfterDownload, Runnable onCancel) {
         ConfigurationManager.Configuration config = getConfigFromUI();
         if (requiresRemoteDownload(config)) {
-            showRemoteDownloadDecisionDialog(loadAfterDownload, onCancel);
+            // Look up the files and their sizes first so the dialog can show them.
+            DownloadUi.resolvePendingAsync(this, modelManager, config, true, pending -> {
+                lastPendingDownloads = pending;
+                showRemoteDownloadDecisionDialog(loadAfterDownload, onCancel);
+            });
             return;
         }
 
@@ -3872,6 +4036,13 @@ public class SettingsActivity extends Activity {
         }
 
         String mmprojName = extractFilenameFromUrl(config.multimodalProjectorUrl);
+        if (lastPendingDownloads != null) {
+            for (ModelManager.PendingDownload d : lastPendingDownloads) {
+                if (d.projector && d.sizeBytes >= 0) {
+                    mmprojName = mmprojName + ", " + ModelManager.formatDownloadSize(d.sizeBytes);
+                }
+            }
+        }
         new AlertDialog.Builder(this)
                 .setTitle(localizedText("mmproj をダウンロード", "Download mmproj"))
                 .setMessage(localizedText("このマルチモーダルモデルは mmproj (", "This multimodal model also uses an mmproj (")
@@ -3927,6 +4098,10 @@ public class SettingsActivity extends Activity {
             message = localizedText(
                     "この操作では Web からモデルをダウンロードします。ダウンロード後にすぐロードしますか？",
                     "This will download the model from the web. Load it immediately after the download?");
+        }
+
+        if (lastPendingDownloads != null && !lastPendingDownloads.isEmpty()) {
+            message = message + "\n\n" + DownloadUi.describe(this, lastPendingDownloads);
         }
 
         AlertDialog.Builder builder = new AlertDialog.Builder(this)
@@ -4133,7 +4308,7 @@ public class SettingsActivity extends Activity {
     private void performBackup() {
         String ts = String.format(Locale.US, "%1$tY-%1$tm-%1$td_%1$tH%1$tM%1$tS", new java.util.Date());
         String folderName = "LlamaBackup_" + ts;
-        showToast(localizedText("バックアップを開始しています...", "Starting backup..."));
+        final TransferProgress progress = new TransferProgress();
         new Thread(() -> {
             try {
                 File configDir = new File(getExternalFilesDir(null), "configs");
@@ -4142,16 +4317,27 @@ public class SettingsActivity extends Activity {
                 int profileCount = 0, modelCount = 0;
                 String settingsJson = buildSharedSettingsJson().toString(2);
 
+                long totalBytes = settingsJson.length();
+                if (configFiles != null) for (File f : configFiles) totalBytes += f.length();
+                for (File f : modelFiles) totalBytes += f.length();
+                int fileTotal = 1 + (configFiles != null ? configFiles.length : 0) + modelFiles.length;
+                progress.show(localizedText("バックアップ中", "Backing up"), totalBytes, fileTotal);
+                int fileNo = 0;
+                progress.startFile("settings.json", ++fileNo);
+
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     String root = "Download/" + folderName + "/";
                     insertJsonToDownloads(settingsJson, "settings.json", root);
+                    progress.add(settingsJson.length());
                     if (configFiles != null) {
                         for (File f : configFiles) {
-                            if (insertToDownloads(f, root + "profiles/", "application/json")) profileCount++;
+                            progress.startFile(f.getName(), ++fileNo);
+                            if (insertToDownloads(f, root + "profiles/", "application/json", progress)) profileCount++;
                         }
                     }
                     for (File f : modelFiles) {
-                        if (insertToDownloads(f, root + "models/", "application/octet-stream")) modelCount++;
+                        progress.startFile(f.getName(), ++fileNo);
+                        if (insertToDownloads(f, root + "models/", "application/octet-stream", progress)) modelCount++;
                     }
                     final int pc = profileCount, mc = modelCount;
                     showToast(localizedText(
@@ -4165,10 +4351,19 @@ public class SettingsActivity extends Activity {
                     profilesDir.mkdirs();
                     modelsDir.mkdirs();
                     writeTextFile(new File(backupDir, "settings.json"), settingsJson);
+                    progress.add(settingsJson.length());
                     if (configFiles != null) {
-                        for (File f : configFiles) { streamCopyFile(f, new File(profilesDir, f.getName())); profileCount++; }
+                        for (File f : configFiles) {
+                            progress.startFile(f.getName(), ++fileNo);
+                            streamCopyFile(f, new File(profilesDir, f.getName()), progress);
+                            profileCount++;
+                        }
                     }
-                    for (File f : modelFiles) { streamCopyFile(f, new File(modelsDir, f.getName())); modelCount++; }
+                    for (File f : modelFiles) {
+                        progress.startFile(f.getName(), ++fileNo);
+                        streamCopyFile(f, new File(modelsDir, f.getName()), progress);
+                        modelCount++;
+                    }
                     final int pc = profileCount, mc = modelCount;
                     showToast(localizedText(
                         "バックアップ完了: " + backupDir.getAbsolutePath() + " (" + pc + " プロファイル, " + mc + " モデル)",
@@ -4178,6 +4373,8 @@ public class SettingsActivity extends Activity {
             } catch (Exception e) {
                 Log.e(TAG, "Backup failed", e);
                 showToast(localizedText("バックアップに失敗しました: ", "Backup failed: ") + e.getMessage());
+            } finally {
+                progress.dismiss();
             }
         }).start();
     }
@@ -4219,7 +4416,8 @@ public class SettingsActivity extends Activity {
     }
 
     @android.annotation.SuppressLint("InlinedApi")
-    private boolean insertToDownloads(File src, String relativePath, String mimeType) throws IOException {
+    private boolean insertToDownloads(File src, String relativePath, String mimeType,
+                                      TransferProgress progress) throws IOException {
         ContentValues cv = new ContentValues();
         cv.put(MediaStore.Downloads.DISPLAY_NAME, src.getName());
         cv.put(MediaStore.Downloads.RELATIVE_PATH, relativePath);
@@ -4228,7 +4426,7 @@ public class SettingsActivity extends Activity {
         if (uri == null) return false;
         try (OutputStream os = getContentResolver().openOutputStream(uri);
              InputStream is = new FileInputStream(src)) {
-            streamCopy(is, os);
+            streamCopy(is, os, progress);
         }
         return true;
     }
@@ -4258,7 +4456,7 @@ public class SettingsActivity extends Activity {
     }
 
     private void restoreFromTree(Uri treeUri) {
-        showToast(localizedText("復元を開始しています...", "Starting restore..."));
+        final TransferProgress progress = new TransferProgress();
         new Thread(() -> {
             try {
                 int profileCount = 0, modelCount = 0;
@@ -4267,7 +4465,8 @@ public class SettingsActivity extends Activity {
                 String[] proj = {
                     DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                     DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                    DocumentsContract.Document.COLUMN_MIME_TYPE
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                    DocumentsContract.Document.COLUMN_SIZE
                 };
 
                 String profilesFolderId = null, modelsFolderId = null, settingsDocId = null;
@@ -4280,8 +4479,43 @@ public class SettingsActivity extends Activity {
                     }
                 }
 
+                // Pre-scan to size the overall progress bar (profiles + models that will be copied).
+                java.util.List<String[]> profileEntries = new java.util.ArrayList<>(); // {id, name}
+                java.util.List<String[]> modelEntries = new java.util.ArrayList<>();   // {id, name}
+                long totalBytes = 0;
+                File configDir = new File(getExternalFilesDir(null), "configs");
+                File modelDir = ModelFileHelper.getModelStorageDir(this);
+                if (profilesFolderId != null) {
+                    Uri childUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, profilesFolderId);
+                    try (Cursor c = getContentResolver().query(childUri, proj, null, null, null)) {
+                        while (c != null && c.moveToNext()) {
+                            String name = c.getString(1);
+                            if (name.endsWith(".json")) {
+                                profileEntries.add(new String[]{c.getString(0), name});
+                                totalBytes += c.isNull(3) ? 0 : c.getLong(3);
+                            }
+                        }
+                    }
+                }
+                if (modelsFolderId != null) {
+                    Uri childUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, modelsFolderId);
+                    try (Cursor c = getContentResolver().query(childUri, proj, null, null, null)) {
+                        while (c != null && c.moveToNext()) {
+                            String name = c.getString(1);
+                            if (ModelFileHelper.isGgufFilename(name) && !new File(modelDir, name).exists()) {
+                                modelEntries.add(new String[]{c.getString(0), name});
+                                totalBytes += c.isNull(3) ? 0 : c.getLong(3);
+                            }
+                        }
+                    }
+                }
+                int fileTotal = (settingsDocId != null ? 1 : 0) + profileEntries.size() + modelEntries.size();
+                progress.show(localizedText("復元中", "Restoring"), totalBytes, fileTotal);
+                int fileNo = 0;
+
                 // Restore shared settings
                 if (settingsDocId != null) {
+                    progress.startFile("settings.json", ++fileNo);
                     Uri settingsUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, settingsDocId);
                     try (InputStream is = getContentResolver().openInputStream(settingsUri);
                          java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream()) {
@@ -4297,43 +4531,25 @@ public class SettingsActivity extends Activity {
                     }
                 }
 
-                File configDir = new File(getExternalFilesDir(null), "configs");
-                if (profilesFolderId != null) {
-                    Uri childUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, profilesFolderId);
-                    try (Cursor c = getContentResolver().query(childUri, proj, null, null, null)) {
-                        while (c != null && c.moveToNext()) {
-                            String id = c.getString(0), name = c.getString(1);
-                            if (name.endsWith(".json")) {
-                                Uri fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, id);
-                                try (InputStream is = getContentResolver().openInputStream(fileUri);
-                                     OutputStream os = new FileOutputStream(new File(configDir, name))) {
-                                    streamCopy(is, os);
-                                }
-                                profileCount++;
-                            }
-                        }
+                for (String[] e : profileEntries) {
+                    progress.startFile(e[1], ++fileNo);
+                    Uri fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, e[0]);
+                    try (InputStream is = getContentResolver().openInputStream(fileUri);
+                         OutputStream os = new FileOutputStream(new File(configDir, e[1]))) {
+                        streamCopy(is, os, progress);
                     }
+                    profileCount++;
                 }
 
-                File modelDir = ModelFileHelper.getModelStorageDir(this);
-                if (modelsFolderId != null) {
-                    Uri childUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, modelsFolderId);
-                    try (Cursor c = getContentResolver().query(childUri, proj, null, null, null)) {
-                        while (c != null && c.moveToNext()) {
-                            String id = c.getString(0), name = c.getString(1);
-                            if (ModelFileHelper.isGgufFilename(name)) {
-                                Uri fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, id);
-                                File dest = new File(modelDir, name);
-                                if (!dest.exists()) {
-                                    try (InputStream is = getContentResolver().openInputStream(fileUri);
-                                         OutputStream os = new FileOutputStream(dest)) {
-                                        streamCopy(is, os);
-                                    }
-                                    modelCount++;
-                                }
-                            }
-                        }
+                for (String[] e : modelEntries) {
+                    progress.startFile(e[1], ++fileNo);
+                    Uri fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, e[0]);
+                    File dest = new File(modelDir, e[1]);
+                    try (InputStream is = getContentResolver().openInputStream(fileUri);
+                         OutputStream os = new FileOutputStream(dest)) {
+                        streamCopy(is, os, progress);
                     }
+                    modelCount++;
                 }
 
                 final int pc = profileCount, mc = modelCount;
@@ -4346,21 +4562,135 @@ public class SettingsActivity extends Activity {
             } catch (Exception e) {
                 Log.e(TAG, "Restore failed", e);
                 showToast(localizedText("復元に失敗しました: ", "Restore failed: ") + e.getMessage());
+            } finally {
+                progress.dismiss();
             }
         }).start();
     }
 
     private void streamCopy(InputStream is, OutputStream os) throws IOException {
-        byte[] buf = new byte[65536];
-        int n;
-        while ((n = is.read(buf)) != -1) os.write(buf, 0, n);
+        streamCopy(is, os, null);
     }
 
-    private void streamCopyFile(File src, File dst) throws IOException {
+    private void streamCopy(InputStream is, OutputStream os, TransferProgress progress) throws IOException {
+        byte[] buf = new byte[65536];
+        int n;
+        while ((n = is.read(buf)) != -1) {
+            os.write(buf, 0, n);
+            if (progress != null) progress.add(n);
+        }
+    }
+
+    private void streamCopyFile(File src, File dst, TransferProgress progress) throws IOException {
         try (InputStream is = new FileInputStream(src);
              OutputStream os = new FileOutputStream(dst)) {
-            streamCopy(is, os);
+            streamCopy(is, os, progress);
         }
+    }
+
+    /**
+     * Determinate progress dialog for backup/restore. Byte-based overall progress (so a single
+     * multi-GB model copy still moves the bar), current file name and "n / m" file counter.
+     * All view access happens on the UI thread; {@link #add(long)} is safe from the worker
+     * thread and throttles UI posts to ~10/s.
+     */
+    private final class TransferProgress {
+        private AlertDialog dialog;
+        private ProgressBar bar;
+        private TextView fileText;
+        private TextView percentText;
+        private volatile long total;
+        private volatile long done;
+        private volatile String currentLabel = "";
+        private volatile int fileIndex;
+        private volatile int fileCount;
+        private long lastPostMs;
+
+        void show(final String title, final long totalBytes, final int files) {
+            total = Math.max(totalBytes, 0);
+            fileCount = files;
+            runOnUiThread(() -> {
+                if (isFinishing()) return;
+                float d = getResources().getDisplayMetrics().density;
+                LinearLayout box = new LinearLayout(SettingsActivity.this);
+                box.setOrientation(LinearLayout.VERTICAL);
+                int pad = (int) (20 * d);
+                box.setPadding(pad, pad, pad, (int) (8 * d));
+                fileText = new TextView(SettingsActivity.this);
+                fileText.setSingleLine(true);
+                fileText.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+                box.addView(fileText);
+                bar = new ProgressBar(SettingsActivity.this, null, android.R.attr.progressBarStyleHorizontal);
+                bar.setMax(1000);
+                bar.setIndeterminate(total <= 0);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                lp.topMargin = (int) (12 * d);
+                box.addView(bar, lp);
+                percentText = new TextView(SettingsActivity.this);
+                percentText.setGravity(Gravity.END);
+                box.addView(percentText);
+                dialog = new AlertDialog.Builder(SettingsActivity.this)
+                        .setTitle(title)
+                        .setView(box)
+                        .setCancelable(false)
+                        .create();
+                dialog.show();
+                // Long model copies: keep the screen (and thus the foreground process) alive.
+                if (dialog.getWindow() != null) {
+                    dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                }
+                render();
+            });
+        }
+
+        /** Announce the file about to be processed (1-based index). */
+        void startFile(String label, int index) {
+            currentLabel = label;
+            fileIndex = index;
+            runOnUiThread(this::render);
+        }
+
+        void add(long n) {
+            done += n;
+            long now = android.os.SystemClock.uptimeMillis();
+            if (now - lastPostMs >= 100 || (total > 0 && done >= total)) {
+                lastPostMs = now;
+                runOnUiThread(this::render);
+            }
+        }
+
+        private void render() {
+            if (dialog == null) return;
+            fileText.setText(fileCount > 0
+                    ? "(" + fileIndex + "/" + fileCount + ") " + currentLabel
+                    : currentLabel);
+            if (total > 0) {
+                long dn = Math.min(done, total);
+                bar.setProgress((int) (dn * 1000L / total));
+                percentText.setText(String.format(Locale.US, "%d%%  (%s / %s)",
+                        (int) (dn * 100L / total), formatMb(dn), formatMb(total)));
+            } else {
+                percentText.setText("");
+            }
+        }
+
+        void dismiss() {
+            runOnUiThread(() -> {
+                try {
+                    if (dialog != null && dialog.isShowing()) dialog.dismiss();
+                } catch (Exception ignored) {
+                }
+                dialog = null;
+            });
+        }
+    }
+
+    private static String formatMb(long bytes) {
+        if (bytes >= 1024L * 1024L * 1024L) {
+            return String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0));
+        }
+        return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
     }
 
     private void showToast(final String msg) {
@@ -4385,18 +4715,25 @@ public class SettingsActivity extends Activity {
         updateApiServerUrlViews();
         // 選択中の LoRA アダプタを表示へ反映
         updateLoraAdapterInfoDisplay();
+        if (downloadPopup != null) {
+            downloadPopup.start();
+        }
     }
 
     @Override
     protected void onPause() {
         super.onPause();
         unregisterNetworkCallback();
+        if (downloadPopup != null) {
+            downloadPopup.stop();
+        }
     }
 
     @Override
     protected void onDestroy() {
         if (modelManager != null) {
             modelManager.removeBusyStateListener(busyStateListener);
+            modelManager.removeDownloadStateListener(inlineDownloadListener);
         }
         super.onDestroy();
     }

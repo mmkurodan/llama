@@ -25,16 +25,20 @@ set(GGML_ROOT_DIR  ${LLAMA_ROOT_DIR}/ggml)
 #   @BUILD_COMPILER@
 #   @BUILD_TARGET@
 # ---------------------------------------------------------
-set(LLAMA_BUILD_NUMBER 10621 CACHE STRING "")
-set(LLAMA_BUILD_COMMIT "c1d0e7a004015f23bc0233470b747b596f29b264" CACHE STRING "")
+set(LLAMA_BUILD_NUMBER 12774 CACHE STRING "")
+set(LLAMA_BUILD_COMMIT "171527522610996f5f0acf12334e185156ca8f44" CACHE STRING "")
 # llama.cpp switched to semantic versioning at v0.3.0; llama_version() needs this string.
-set(LLAMA_VERSION      "0.3.0"  CACHE STRING "")
+set(LLAMA_VERSION      "1.1.0"  CACHE STRING "")
 set(BUILD_COMPILER     "Clang"   CACHE STRING "")
 set(BUILD_TARGET       "android" CACHE STRING "")
 
 # ggml.c expects these string macros to be defined at compile time.
-set(GGML_VERSION      "0.22.0" CACHE STRING "")
-set(GGML_BUILD_COMMIT "c1d0e7a004015f23bc0233470b747b596f29b264" CACHE STRING "")
+set(GGML_VERSION      "1.1.1" CACHE STRING "")
+set(GGML_BUILD_COMMIT "171527522610996f5f0acf12334e185156ca8f44" CACHE STRING "")
+# ggml 1.1.1: ggml-version.h.in also carries the numeric parts (ggml.c static_asserts MAJOR == 1).
+set(GGML_VERSION_MAJOR 1)
+set(GGML_VERSION_MINOR 1)
+set(GGML_VERSION_PATCH 1)
 
 # ---------------------------------------------------------
 # embedded license text for --license in common/arg.cpp
@@ -61,6 +65,16 @@ configure_file(
     ${CMAKE_CURRENT_BINARY_DIR}/build-info.cpp
 )
 
+# v0.8.0: src/llama.cpp and ggml/src/ggml.c now include generated version headers.
+configure_file(
+    ${LLAMA_ROOT_DIR}/src/llama-version.h.in
+    ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h
+)
+configure_file(
+    ${GGML_ROOT_DIR}/src/ggml-version.h.in
+    ${CMAKE_CURRENT_BINARY_DIR}/ggml-version.h
+)
+
 # ---------------------------------------------------------
 # llama core sources
 # ---------------------------------------------------------
@@ -74,6 +88,11 @@ file(GLOB LLAMA_COMMON_FILES CONFIGURE_DEPENDS
 
 file(GLOB LLAMA_COMMON_JINJA_FILES CONFIGURE_DEPENDS
     ${LLAMA_ROOT_DIR}/common/jinja/*.cpp
+)
+
+# v0.8.0: chat template parsers moved to common/parsers/ subdirectory
+file(GLOB LLAMA_COMMON_PARSER_FILES CONFIGURE_DEPENDS
+    ${LLAMA_ROOT_DIR}/common/parsers/*.cpp
 )
 
 set(LLAMA_VENDOR_FILES
@@ -102,7 +121,11 @@ set(MTMD_SOURCES
     ${LLAMA_ROOT_DIR}/tools/mtmd/mtmd-audio.cpp
     ${LLAMA_ROOT_DIR}/tools/mtmd/mtmd-image.cpp
     ${LLAMA_ROOT_DIR}/tools/mtmd/mtmd-helper.cpp
-    ${LLAMA_ROOT_DIR}/tools/mtmd/clip.cpp
+    ${LLAMA_ROOT_DIR}/tools/mtmd/mtmd-helper-gen.cpp
+    # v1.0.0: clip.cpp was split into mtmd-model / mtmd-graph / mtmd-subcontext.
+    ${LLAMA_ROOT_DIR}/tools/mtmd/mtmd-model.cpp
+    ${LLAMA_ROOT_DIR}/tools/mtmd/mtmd-graph.cpp
+    ${LLAMA_ROOT_DIR}/tools/mtmd/mtmd-subcontext.cpp
     ${MTMD_MODEL_SOURCES}
 )
 
@@ -110,6 +133,7 @@ set(LLAMA_SOURCES
     ${LLAMA_ROOT_FILES}
     ${LLAMA_COMMON_FILES}
     ${LLAMA_COMMON_JINJA_FILES}
+    ${LLAMA_COMMON_PARSER_FILES}
     ${LLAMA_SRC_FILES}
     ${LLAMA_MODEL_FILES}
     ${MTMD_SOURCES}
@@ -136,6 +160,12 @@ set(GGML_SOURCES
     ${GGML_CORE_SOURCES}
     ${GGML_CPU_SOURCES}
 )
+
+# v0.8.0: tiled matmul kernels in ggml-cpu/tiled/
+file(GLOB GGML_CPU_TILED_SOURCES CONFIGURE_DEPENDS
+    ${GGML_ROOT_DIR}/src/ggml-cpu/tiled/*.cpp
+)
+list(APPEND GGML_SOURCES ${GGML_CPU_TILED_SOURCES})
 
 # ---------------------------------------------------------
 # ARM feature flags for the repacked-quant GEMM/GEMV kernels (decode hot path).
@@ -326,8 +356,10 @@ endif()
 target_include_directories(
     llama_jni
     PRIVATE
+    ${CMAKE_CURRENT_BINARY_DIR}  # generated headers: build-info.cpp, llama-version.h (v0.8.0)
     ${LLAMA_ROOT_DIR}/include
     ${LLAMA_ROOT_DIR}/common
+    ${LLAMA_ROOT_DIR}/common/parsers
     ${LLAMA_ROOT_DIR}/src
     ${LLAMA_ROOT_DIR}/vendor
     # sha256.c includes "rotate-bits/rotate-bits.h" relative to vendor/hash.

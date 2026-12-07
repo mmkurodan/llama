@@ -20,7 +20,12 @@ import java.security.KeyStore;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateEncodingException;
 import java.security.cert.X509Certificate;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Enumeration;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -81,6 +86,9 @@ public class ModelManager {
     private static final String DEFAULT_CONFIG_NAME = "default";
     private static final String PREFS_NAME = "ollama_prefs";
     private static final String PREF_LOG_LEVEL = "log_level";
+    // Name of the configuration whose model is held resident in the dedicated embedding slot
+    // (hybrid fast-lane). Empty/absent = feature off (embeddings fall back to the main model).
+    private static final String PREF_RESIDENT_EMBEDDING_CONFIG = "resident_embedding_config";
     private static final int DEFAULT_LOG_LEVEL_INFO = 2;
     private static final int DEFAULT_N_CTX = 2048;
     private static final int DEFAULT_N_THREADS = 2;
@@ -118,6 +126,11 @@ public class ModelManager {
     private volatile String currentConfigName = null;
     private volatile String currentModelPath = null;
     private volatile ConfigurationManager.Configuration lastLoadedConfig = null;
+    // Resident embedding model (hybrid fast-lane). residentEmbeddingConfigName is the
+    // user-selected config (persisted); residentEmbeddingLoadedPath is the model file path
+    // currently loaded into the native resident slot ("" = none), used to skip redundant loads.
+    private volatile String residentEmbeddingConfigName = null;
+    private volatile String residentEmbeddingLoadedPath = null;
     private volatile String currentConfiguredMmprojPath = null;
     // (model, mmproj) pairs whose projector failed to activate at native init in this session
     // (init returned "ok" but the model came up text-only — i.e. the mmproj is incompatible).
@@ -145,6 +158,10 @@ public class ModelManager {
     // Integer.MIN_VALUE = "unknown" so the first load always initializes.
     private volatile int currentKvCacheTypeK = Integer.MIN_VALUE;
     private volatile int currentKvCacheTypeV = Integer.MIN_VALUE;
+    // The image token budget is passed to mtmd at projector init only, so a change forces a reload.
+    private volatile int currentImageMaxTokens = Integer.MIN_VALUE;
+    // The Vision encoder backend (CPU/GPU) is also fixed at projector init. null = unknown (force reload).
+    private volatile Boolean currentVisionEncoderGpu = null;
     // Set when settings are saved: force a model reload on the next load so any config
     // change (incl. GPU/NPU backend) takes effect for both direct and API runs.
     private volatile boolean reloadRequested = false;
@@ -243,6 +260,249 @@ public class ModelManager {
         if (BuildConfig.DEBUG) {
             Log.d(TAG, "Initial log level set to " + savedLogLevel);
         }
+
+        String savedResidentEmbd = prefs.getString(PREF_RESIDENT_EMBEDDING_CONFIG, null);
+        if (savedResidentEmbd != null && !savedResidentEmbd.trim().isEmpty()) {
+            residentEmbeddingConfigName = savedResidentEmbd.trim();
+        }
+
+        // Single native progress sink; fanned out to UI listeners (app popup, Settings, WebUI status).
+        llama.setDownloadProgressListener(this::onNativeDownloadProgress);
+    }
+
+    // ---- Download confirmation / progress -------------------------------------------------------
+
+    /** One remote file that a configuration still needs to download before it can load. */
+    public static final class PendingDownload {
+        public final String fileName;
+        public final String url;
+        public final boolean projector;
+        /** Remote size in bytes, or -1 when unknown (filled by {@link #resolveDownloadSizes}). */
+        public volatile long sizeBytes = -1;
+
+        public PendingDownload(String fileName, String url, boolean projector) {
+            this.fileName = fileName;
+            this.url = url;
+            this.projector = projector;
+        }
+    }
+
+    /** Snapshot of the model download currently in progress (immutable). */
+    public static final class DownloadState {
+        public static final DownloadState IDLE = new DownloadState(false, null, 0, -1, null);
+        public final boolean active;
+        public final String fileName;
+        public final int percent;
+        public final long totalBytes;
+        /** Configuration whose load triggered the download, or null (standalone download). */
+        public final String configName;
+
+        DownloadState(boolean active, String fileName, int percent, long totalBytes, String configName) {
+            this.active = active;
+            this.fileName = fileName;
+            this.percent = percent;
+            this.totalBytes = totalBytes;
+            this.configName = configName;
+        }
+
+        public long downloadedBytes() {
+            return totalBytes > 0 ? totalBytes * Math.max(0, Math.min(100, percent)) / 100 : -1;
+        }
+    }
+
+    public interface DownloadStateListener {
+        /** Called on the download thread; post to the UI thread as needed. */
+        void onDownloadStateChanged(DownloadState state);
+    }
+
+    private final CopyOnWriteArrayList<DownloadStateListener> downloadStateListeners = new CopyOnWriteArrayList<>();
+    private volatile DownloadState downloadState = DownloadState.IDLE;
+    private volatile String downloadingConfigName;
+    private final Map<String, Long> remoteSizeCache = new ConcurrentHashMap<>();
+
+    public DownloadState getDownloadState() {
+        return downloadState;
+    }
+
+    public void addDownloadStateListener(DownloadStateListener l) {
+        if (l != null) {
+            downloadStateListeners.addIfAbsent(l);
+        }
+    }
+
+    public void removeDownloadStateListener(DownloadStateListener l) {
+        if (l != null) {
+            downloadStateListeners.remove(l);
+        }
+    }
+
+    private void publishDownloadState(DownloadState state) {
+        downloadState = state;
+        for (DownloadStateListener l : downloadStateListeners) {
+            try {
+                l.onDownloadStateChanged(state);
+            } catch (Throwable t) {
+                Log.w(TAG, "Download state listener failed", t);
+            }
+        }
+    }
+
+    private void onNativeDownloadProgress(int percent) {
+        DownloadState cur = downloadState;
+        if (!cur.active || cur.percent == percent) {
+            return;
+        }
+        publishDownloadState(new DownloadState(true, cur.fileName, percent, cur.totalBytes, cur.configName));
+    }
+
+    /**
+     * Remote files {@code configName} still needs (model incl. missing split shards, and — when
+     * {@code includeProjector} — a configured remote mmproj). Empty when everything is on the
+     * device or the profile uses only imported local files. Does no network I/O.
+     */
+    public List<PendingDownload> getPendingDownloads(String configName, boolean includeProjector) {
+        ConfigurationManager.Configuration config;
+        try {
+            config = configManager.loadConfiguration(normalizeConfigName(configName));
+        } catch (IOException | JSONException e) {
+            return new ArrayList<>();
+        }
+        return getPendingDownloads(config, includeProjector);
+    }
+
+    /** Same as {@link #getPendingDownloads(String, boolean)} for an (unsaved) configuration object. */
+    public List<PendingDownload> getPendingDownloads(ConfigurationManager.Configuration config, boolean includeProjector) {
+        List<PendingDownload> result = new ArrayList<>();
+        if (config == null) {
+            return result;
+        }
+        String modelUrl = config.modelUrl;
+        String filename = extractFilenameFromUrl(modelUrl);
+        if (filename != null && !filename.isEmpty() && ModelFileHelper.isRemoteModelReference(modelUrl)) {
+            File destFile = new File(getModelStorageDir(), filename);
+            boolean missing = !destFile.exists() || destFile.length() == 0;
+            Matcher split = SPLIT_GGUF_PATTERN.matcher(filename);
+            if (split.matches()) {
+                int count = Integer.parseInt(split.group(3));
+                String token = "-" + split.group(2) + "-of-" + split.group(3) + ".gguf";
+                for (int i = 1; i <= count; i++) {
+                    String shardToken = String.format(Locale.US, "-%05d-of-%s.gguf", i, split.group(3));
+                    String shardName = filename.replace(token, shardToken);
+                    File shard = new File(getModelStorageDir(), shardName);
+                    if (!shard.exists() || shard.length() == 0) {
+                        result.add(new PendingDownload(shardName, modelUrl.replace(token, shardToken), false));
+                    }
+                }
+            } else if (missing) {
+                result.add(new PendingDownload(filename, modelUrl, false));
+            }
+        }
+        if (includeProjector) {
+            MultimodalProjectorResolution projector = resolveMultimodalProjectorPath(config, false, false);
+            String mmprojUrl = config.multimodalProjectorUrl;
+            if (projector.errorMessage == null && projector.projectorPath != null
+                    && mmprojUrl != null && ModelFileHelper.isRemoteModelReference(mmprojUrl)) {
+                File mmproj = new File(projector.projectorPath);
+                if (!mmproj.exists() || mmproj.length() == 0) {
+                    result.add(new PendingDownload(mmproj.getName(), mmprojUrl.trim(), true));
+                }
+            }
+        }
+        return result;
+    }
+
+    /** Fill {@link PendingDownload#sizeBytes} via HTTP HEAD. Blocking — call off the UI thread. */
+    public void resolveDownloadSizes(List<PendingDownload> downloads) {
+        if (downloads == null) {
+            return;
+        }
+        for (PendingDownload d : downloads) {
+            d.sizeBytes = fetchRemoteSize(d.url);
+        }
+    }
+
+    /** Sum of known sizes, or -1 if any size is unknown. */
+    public static long totalDownloadBytes(List<PendingDownload> downloads) {
+        long total = 0;
+        for (PendingDownload d : downloads) {
+            if (d.sizeBytes < 0) {
+                return -1;
+            }
+            total += d.sizeBytes;
+        }
+        return total;
+    }
+
+    /**
+     * Size of a remote file in bytes, or -1 when it cannot be determined. Hugging Face "resolve"
+     * URLs redirect to a CDN; the first response already carries {@code X-Linked-Size}.
+     */
+    public long fetchRemoteSize(String url) {
+        if (url == null || url.trim().isEmpty()) {
+            return -1;
+        }
+        Long cached = remoteSizeCache.get(url);
+        if (cached != null) {
+            return cached;
+        }
+        long size = -1;
+        String current = url.trim();
+        for (int hop = 0; hop < 6 && current != null; hop++) {
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(current).openConnection();
+                conn.setInstanceFollowRedirects(false);
+                conn.setRequestMethod("HEAD");
+                conn.setConnectTimeout(8000);
+                conn.setReadTimeout(8000);
+                conn.setRequestProperty("Accept-Encoding", "identity");
+                int code = conn.getResponseCode();
+                String linked = conn.getHeaderField("X-Linked-Size");
+                if (linked != null) {
+                    try {
+                        size = Long.parseLong(linked.trim());
+                        break;
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+                if (code >= 300 && code < 400) {
+                    String location = conn.getHeaderField("Location");
+                    current = location != null ? new URL(new URL(current), location).toString() : null;
+                    continue;
+                }
+                if (code >= 200 && code < 300) {
+                    long len = conn.getContentLengthLong();
+                    size = len > 0 ? len : -1;
+                }
+                break;
+            } catch (Exception e) {
+                Log.w(TAG, "HEAD failed for " + current + ": " + e);
+                break;
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+        }
+        if (size > 0) {
+            remoteSizeCache.put(url, size);
+        }
+        return size;
+    }
+
+    /** "1.23 GB" / "456 MB" / "?" (unknown). */
+    public static String formatDownloadSize(long bytes) {
+        if (bytes < 0) {
+            return "?";
+        }
+        double v = bytes;
+        String[] units = {"B", "KB", "MB", "GB", "TB"};
+        int u = 0;
+        while (v >= 1000 && u < units.length - 1) {
+            v /= 1000;
+            u++;
+        }
+        return u == 0 ? (bytes + " B") : String.format(Locale.US, v >= 100 ? "%.0f %s" : "%.2f %s", v, units[u]);
     }
     
     public static synchronized ModelManager getInstance(Context context) {
@@ -384,13 +644,17 @@ public class ModelManager {
                     && configuredModelFile.getAbsolutePath().equals(currentModelPath)
                     && Objects.equals(projectorResolution.projectorPath, currentConfiguredMmprojPath)
                     // バックエンド設定が変わったら別物として再ロードさせる (NPU/GPU はロード時にしか効かない)
-                    && config.backendType == currentBackendType
+                    // compare the effective values (GPU profiles run on CPU once the GPU is unusable),
+                    // without mutating the caller's config, which may be saved later
+                    && effectiveBackendType(config) == currentBackendType
                     && config.npuEnabled == currentNpuEnabled
-                    && config.gpuOffloadLayers == currentGpuOffloadLayers
+                    && effectiveGpuLayers(config) == currentGpuOffloadLayers
                     // use_mmap / KV cache 量子化も同様にロード時にしか効かないため、変更時は再ロードが必要
                     && config.useMmap == currentUseMmap
                     && config.kvCacheTypeK == currentKvCacheTypeK
-                    && config.kvCacheTypeV == currentKvCacheTypeV;
+                    && config.kvCacheTypeV == currentKvCacheTypeV
+                    && config.imageMaxTokens == currentImageMaxTokens
+                    && Objects.equals(config.visionEncoderGpu, currentVisionEncoderGpu);
         }
     }
 
@@ -530,6 +794,7 @@ public class ModelManager {
 
     public boolean downloadConfigurationAssets(String configName, boolean allowProjectorDownload) {
         boolean shouldClearPendingLoad = false;
+        downloadingConfigName = configName;
         try {
             ConfigurationManager.Configuration config = configManager.loadConfiguration(configName);
             DiagnosticsLogger.logEvent(context, "model-download", "Downloading configuration assets: " + configName);
@@ -623,8 +888,10 @@ public class ModelManager {
             boolean allowProjectorDownload) {
         lastDisabledMmprojMessage = null;
         boolean shouldClearPendingLoad = false;
+        downloadingConfigName = configName;
         try {
             ConfigurationManager.Configuration config = configManager.loadConfiguration(configName);
+            applyGpuUnusableOverride(config);
             // Apply per-request n_ctx override (from options.num_ctx) if set.
             if (nCtxOverrideForNextLoad > 0) {
                 config.nCtx = nCtxOverrideForNextLoad;
@@ -725,6 +992,8 @@ public class ModelManager {
                     && currentUseMmap == config.useMmap
                     && currentKvCacheTypeK == config.kvCacheTypeK
                     && currentKvCacheTypeV == config.kvCacheTypeV
+                    && currentImageMaxTokens == config.imageMaxTokens
+                    && Objects.equals(currentVisionEncoderGpu, config.visionEncoderGpu)
                     && !reloadRequested;
 
             // If same model is already loaded AND the backend is unchanged, just re-apply parameters
@@ -764,7 +1033,8 @@ public class ModelManager {
             if (requiresModelInit) {
                 shouldClearPendingLoad = true;
                 try {
-                    PendingModelLoadStore.writePendingLoad(context, configName, modelPath, config.modelUrl);
+                    PendingModelLoadStore.writePendingLoad(context, configName, modelPath, config.modelUrl,
+                            config.backendType, config.gpuOffloadLayers);
                 } catch (IOException | JSONException e) {
                     Log.e(TAG, "Failed to persist pending model load marker", e);
                     if (listener != null) {
@@ -858,6 +1128,8 @@ public class ModelManager {
                 }
 
                 currentModelPath = modelPath;
+                updateHarmonyOutputMode(modelPath);
+                cacheChatTemplate();
                 currentConfiguredMmprojPath = mmprojPath;
                 currentSupportsVision = llama.supportsVision();
                 currentSupportsAudio = llama.supportsAudio();
@@ -876,6 +1148,7 @@ public class ModelManager {
                     Log.i(TAG, "Projector initialized in vision-only mode; audio encoder will be loaded on demand");
                 }
                 currentMmprojPath = multimodalActive ? mmprojPath : null;
+                reportGpuKernelWarningIfAny(config);
             }
 
             // Set parameters from configuration
@@ -900,6 +1173,8 @@ public class ModelManager {
             currentUseMmap = config.useMmap;
             currentKvCacheTypeK = config.kvCacheTypeK;
             currentKvCacheTypeV = config.kvCacheTypeV;
+            currentImageMaxTokens = config.imageMaxTokens;
+            currentVisionEncoderGpu = config.visionEncoderGpu;
             reloadRequested = false;   // 反映済み
 
             if (listener != null) {
@@ -1008,6 +1283,12 @@ public class ModelManager {
         // load reliably when mmap's contiguous address-space reservation intermittently fails.
         llama.setUseMmap(config.useMmap);
 
+        // Per-image token budget for the multimodal projector (applied at next model init).
+        llama.setImageMaxTokens(config.imageMaxTokens);
+
+        // Vision encoder (mtmd) backend: CPU by default; GPU only when enabled and the GPU backend is on.
+        llama.setMmprojUseGpu(config.visionEncoderGpu && nGpuLayers != 0);
+
         // Compute backend を JNI へ通知 (ADSP_LIBRARY_PATH 設定含む)
         String nativeLibDir = context.getApplicationInfo().nativeLibraryDir;
         llama.setBackendConfig(config.backendType, config.npuEnabled, nativeLibDir);
@@ -1027,6 +1308,96 @@ public class ModelManager {
             }
         }
         llama.setSpeculative(config.mtpEnabled ? mtpPathToUse : "", mtpNDraft, config.mtpEnabled);
+    }
+
+    private boolean gpuKernelWarningReported = false;
+
+    /**
+     * GGUF chat template of the loaded model, read once right after init. /props and /api/show
+     * use this instead of LlamaNative.getChatTemplate(), which takes the native g_mutex and so
+     * blocked for the whole of a generation or model load. The WebUI polls /props with an 8 s
+     * timeout, so a long generation showed "Server unavailable — Connection timed out".
+     * null = not cached (no model loaded).
+     */
+    private volatile String cachedChatTemplate = null;
+
+    public String getCachedChatTemplate() {
+        return cachedChatTemplate;
+    }
+
+    private void cacheChatTemplate() {
+        try {
+            String template = llama.getChatTemplate();
+            cachedChatTemplate = template != null ? template : "";
+        } catch (Throwable t) {
+            Log.w(TAG, "Could not cache chat template", t);
+            cachedChatTemplate = "";
+        }
+    }
+    /** Set when the OpenCL backend reported missing core kernels: GPU cannot work in this process. */
+    private volatile boolean gpuUnusableInProcess = false;
+
+    /**
+     * Once the GPU is known to be unusable in this process (core OpenCL kernels failed to build;
+     * kernels are built once per process), load GPU profiles on CPU directly. Without this, every
+     * request would reload: try GPU, fail, fall back to CPU, then mismatch the GPU profile again.
+     * In-memory only; the saved profile keeps its GPU setting.
+     */
+    private int effectiveBackendType(ConfigurationManager.Configuration config) {
+        return gpuUnusableInProcess ? ConfigurationManager.Configuration.BACKEND_CPU : config.backendType;
+    }
+
+    private int effectiveGpuLayers(ConfigurationManager.Configuration config) {
+        return gpuUnusableInProcess && config.backendType != ConfigurationManager.Configuration.BACKEND_CPU
+                ? 0 : config.gpuOffloadLayers;
+    }
+
+    private void applyGpuUnusableOverride(ConfigurationManager.Configuration config) {
+        if (gpuUnusableInProcess && config != null
+                && config.backendType != ConfigurationManager.Configuration.BACKEND_CPU) {
+            config.backendType = ConfigurationManager.Configuration.BACKEND_CPU;
+            config.gpuOffloadLayers = 0;
+        }
+    }
+
+
+    /**
+     * The OpenCL backend no longer exits when the device's GPU compiler rejects a kernel; it keeps
+     * the GPU and runs only the affected ops on CPU. Tell the user once per process, since a slower
+     * model on GPU-capable hardware is otherwise unexplained.
+     */
+    private void reportGpuKernelWarningIfAny(ConfigurationManager.Configuration config) {
+        // Not skipped for CPU: after a GPU->CPU auto-fallback config.backendType is already CPU,
+        // and the warning is only ever set when the OpenCL plugin was loaded.
+        if (gpuKernelWarningReported) {
+            return;
+        }
+        String warning;
+        try {
+            warning = llama.getGpuKernelWarning();
+        } catch (Throwable t) {   // older native library without the method
+            return;
+        }
+        if (warning == null || warning.trim().isEmpty()) {
+            return;
+        }
+        if (warning.contains("core kernels missing")) {
+            gpuUnusableInProcess = true;
+        }
+        gpuKernelWarningReported = true;
+        Log.w(TAG, "GPU kernel soft-load: " + warning);
+        DiagnosticsLogger.logEvent(context, "gpu-kernel", warning.trim());
+        if (listener != null && warning.contains("core kernels missing")) {
+            listener.onError("This device's GPU driver could not compile the GPU kernels that every model"
+                    + " needs, so the GPU cannot be used with this app version."
+                    + "／この端末のGPUドライバで、全モデルに必要なGPUカーネルをコンパイルできなかったため、"
+                    + "このバージョンではGPUを使用できません。");
+        } else if (listener != null) {
+            listener.onError("Some GPU kernels could not be compiled by this device's GPU driver;"
+                    + " those operations run on CPU and the rest stays on GPU."
+                    + "／この端末のGPUドライバで一部のGPUカーネルをコンパイルできなかったため、"
+                    + "該当する処理のみCPUで実行し、それ以外はGPUで動作します。");
+        }
     }
 
     private int safePositive(int value, int fallback) {
@@ -1333,11 +1704,32 @@ public class ModelManager {
             break;
         }
 
+        // gpt-oss (harmony): rewrite analysis/final channels to <think>…</think>answer.
+        if (llama.isHarmonyOutput() && result != null && !isCtxLimitError(result)) {
+            result = HarmonyFormat.toThinkFormat(result);
+        }
+
         if (listener != null) {
             listener.onGenerationComplete(currentConfigName, result);
         }
 
         return result;
+    }
+
+    private void updateHarmonyOutputMode(String modelPath) {
+        boolean harmony = HarmonyFormat.isHarmonyModelPath(modelPath != null ? new File(modelPath).getName() : null);
+        if (!harmony) {
+            try {
+                harmony = HarmonyFormat.looksLikeHarmonyTemplate(llama.getChatTemplate());
+            } catch (Throwable t) {
+                Log.w(TAG, "Could not read chat template for harmony detection", t);
+            }
+        }
+        llama.setHarmonyOutput(harmony);
+        if (harmony) {
+            DiagnosticsLogger.logEvent(context, "harmony", "gpt-oss harmony output conversion enabled: "
+                    + (modelPath != null ? new File(modelPath).getName() : "?"));
+        }
     }
 
     /**
@@ -1368,6 +1760,131 @@ public class ModelManager {
             return llama.embed(text == null ? "" : text);
         } catch (Throwable t) {
             Log.e(TAG, "embed failed", t);
+            return "{\"error\":\"embed exception\"}";
+        }
+    }
+
+    // ==================== Resident embedding model (hybrid fast-lane) ====================
+
+    /** Config name whose model is held resident in the dedicated embedding slot, or null if off. */
+    public String getResidentEmbeddingConfigName() {
+        return residentEmbeddingConfigName;
+    }
+
+    /** True when a resident embedding model is configured (embeddings should use the fast-lane). */
+    public boolean isResidentEmbeddingEnabled() {
+        String name = residentEmbeddingConfigName;
+        return name != null && !name.trim().isEmpty();
+    }
+
+    /**
+     * Select (and persist) the configuration whose model is held resident for embeddings, or pass
+     * null/empty to disable the feature. Disabling immediately frees the native resident slot.
+     * The model itself is (re)loaded lazily on the next {@link #embedResident(String)} call so this
+     * never blocks on a model load.
+     */
+    public void setResidentEmbeddingConfigName(String configName) {
+        String normalized = (configName == null || configName.trim().isEmpty())
+                ? null : configName.trim();
+        residentEmbeddingConfigName = normalized;
+        try {
+            SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            if (normalized == null) {
+                prefs.edit().remove(PREF_RESIDENT_EMBEDDING_CONFIG).apply();
+            } else {
+                prefs.edit().putString(PREF_RESIDENT_EMBEDDING_CONFIG, normalized).apply();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to persist resident embedding config", t);
+        }
+        if (normalized == null) {
+            unloadResidentEmbeddingModel();
+        }
+    }
+
+    /** Frees the native resident embedding slot (if any) and clears the loaded-path cache. */
+    public void unloadResidentEmbeddingModel() {
+        try {
+            llama.unloadEmbeddingModel();
+        } catch (Throwable t) {
+            Log.w(TAG, "unloadEmbeddingModel failed", t);
+        }
+        residentEmbeddingLoadedPath = null;
+    }
+
+    /**
+     * Ensure the configured resident embedding model is loaded into the native resident slot.
+     * Resolves the config's model file (must already be present on disk — this path never
+     * downloads) and loads it CPU-only. No-op when the same model is already resident. Returns
+     * false when the feature is off, the config/model file is missing, or the native load fails
+     * (e.g. the model exceeds the ~1B resident-size guard). Caller holds the busy lock.
+     */
+    public boolean ensureEmbeddingModelLoaded() {
+        String configName = residentEmbeddingConfigName;
+        if (configName == null || configName.trim().isEmpty()) {
+            return false;
+        }
+        ConfigurationManager.Configuration config;
+        File modelFile;
+        try {
+            config = configManager.loadConfiguration(configName);
+            String filename = extractFilenameFromUrl(config.modelUrl);
+            if (filename == null || filename.isEmpty()) {
+                Log.e(TAG, "Resident embedding: cannot determine filename for config " + configName);
+                return false;
+            }
+            modelFile = new File(getModelStorageDir(), filename);
+        } catch (IOException | JSONException e) {
+            Log.e(TAG, "Resident embedding: failed to load config " + configName, e);
+            return false;
+        }
+        // Auto-download if the model file is missing — mirrors loadConfiguration() behaviour.
+        if (!modelFile.exists() || modelFile.length() == 0) {
+            Log.i(TAG, "Resident embedding: model not found, downloading: " + modelFile.getName());
+            String availErr = ensureModelFilesAvailable(config, modelFile);
+            if (availErr != null) {
+                Log.e(TAG, "Resident embedding: " + availErr);
+                return false;
+            }
+        }
+        String modelPath = modelFile.getAbsolutePath();
+        // Do NOT short-circuit on the Java-side path cache here: a full native teardown
+        // (llama.free() -> llama_jni_free) frees the resident embedding model without going
+        // through this class, which would leave residentEmbeddingLoadedPath stale and make the
+        // next embedResident() fail with "embedding model not loaded". Always call the native
+        // loader, which is idempotent — it returns "already-loaded" only when the resident
+        // model/context are actually present.
+        try {
+            String result = llama.loadEmbeddingModel(modelPath);
+            if ("ok".equals(result) || "already-loaded".equals(result)) {
+                residentEmbeddingLoadedPath = modelPath;
+                DiagnosticsLogger.logEvent(context, "resident-embedding-load",
+                        "config=" + configName + " path=" + modelPath + " result=" + result);
+                return true;
+            }
+            Log.e(TAG, "Resident embedding load failed (" + configName + "): " + result);
+            residentEmbeddingLoadedPath = null;
+            return false;
+        } catch (Throwable t) {
+            Log.e(TAG, "loadEmbeddingModel failed", t);
+            residentEmbeddingLoadedPath = null;
+            return false;
+        }
+    }
+
+    /**
+     * Compute a sentence embedding using the resident embedding model, loading it on demand.
+     * Returns the native JSON string, or {@code {"error":...}} if the resident model is
+     * unavailable. Does NOT touch the main chat model. Caller holds the busy lock.
+     */
+    public String embedResident(String text) {
+        if (!ensureEmbeddingModelLoaded()) {
+            return "{\"error\":\"resident embedding model unavailable\"}";
+        }
+        try {
+            return llama.embedResident(text == null ? "" : text);
+        } catch (Throwable t) {
+            Log.e(TAG, "embedResident failed", t);
             return "{\"error\":\"embed exception\"}";
         }
     }
@@ -1475,7 +1992,9 @@ public class ModelManager {
     }
 
     private void clearLoadedModelState() {
+        cachedChatTemplate = null;
         currentModelPath = null;
+        llama.setHarmonyOutput(false);
         currentConfiguredMmprojPath = null;
         currentMmprojPath = null;
         currentSupportsVision = false;
@@ -1487,7 +2006,14 @@ public class ModelManager {
         currentUseMmap = true;
         currentKvCacheTypeK = Integer.MIN_VALUE;
         currentKvCacheTypeV = Integer.MIN_VALUE;
+        currentImageMaxTokens = Integer.MIN_VALUE;
+        currentVisionEncoderGpu = null;
         modelLoaded = false;
+        // A full native teardown (llama.free() -> llama_jni_free) also frees the resident
+        // embedding model, so the cached resident path is no longer valid. Clear it to force a
+        // reload on the next embedding request (prevents the stale-cache 500 "Embedding
+        // generation failed" after a keep_alive=0 unload or model switch).
+        residentEmbeddingLoadedPath = null;
     }
 
     private String normalizeConfigName(String configName) {
@@ -1506,6 +2032,16 @@ public class ModelManager {
      * The wake lock has a long safety timeout and is always released in the finally block.
      */
     private String downloadWithWakeLock(String url, String destPath) {
+        publishDownloadState(new DownloadState(true, new File(destPath).getName(), 0,
+                fetchRemoteSize(url), downloadingConfigName));
+        try {
+            return downloadWithWakeLockInner(url, destPath);
+        } finally {
+            publishDownloadState(DownloadState.IDLE);
+        }
+    }
+
+    private String downloadWithWakeLockInner(String url, String destPath) {
         PowerManager.WakeLock wakeLock = null;
         try {
             PowerManager powerManager = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
@@ -1574,6 +2110,7 @@ public class ModelManager {
             return null;
         }
         File dest = uniqueDestinationFile(getModelStorageDir(), base);
+        downloadingConfigName = null;
         String result = downloadWithWakeLock(url.trim(), dest.getAbsolutePath());
         boolean ok = "ok".equals(result) || (dest.isFile() && dest.length() > 0);
         return ok ? dest.getName() : null;

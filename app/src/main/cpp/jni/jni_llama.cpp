@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <vector>
 #include <mutex>
@@ -50,6 +51,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "sampling.h"
+#include "reasoning-budget.h"
 #include "common.h"
 #include "speculative.h"
 #include "json-schema-to-grammar.h"
@@ -106,7 +108,7 @@ static llama_context                   *g_ctx_dft = nullptr; // borrowed from g_
 static common_params                    g_spec_cp;       // kept alive for g_spec
 static common_context_seq_rm_type       g_ctx_tgt_rm = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 static common_context_seq_rm_type       g_ctx_dft_rm = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
-static llama_batch                      g_spec_batch = {};   // [id_last, draft...] eval batch
+static common_batch                     g_spec_batch;        // [id_last, draft...] eval batch
 static std::vector<llama_token>         g_spec_prompt;       // committed tokens (draft params .prompt)
 // Per-generation MTP stats (reset before the loop, logged after). g_spec_stat_eval counts
 // every position fed to llama_decode during speculation (incl. rejected drafts + retries);
@@ -117,6 +119,22 @@ static long g_spec_stat_steps = 0, g_spec_stat_out = 0, g_spec_stat_eval = 0;
 static std::string g_mtp_path;            // path to the MTP-head draft GGUF ("" = none)
 static int32_t     g_mtp_n_draft = 2;     // max tokens drafted per step (MTP heads reliably predict ~1-2 ahead)
 static bool        g_mtp_enabled = false; // master toggle (default off = unchanged behaviour)
+
+// ---- Resident embedding model (hybrid fast-lane) ----
+// A SECOND, dedicated small model held in memory alongside g_model/g_ctx so that
+// embedding requests never evict the main chat model (and vice-versa). Like the MTP
+// draft handles above, this proves two models can coexist. It is loaded CPU-only with
+// mmap (weights stay file-backed, avoiding the device's anon-RSS force-stop governor and
+// never contending for GPU VRAM with the main model). Guarded to <=~1B params so the
+// resident slot cannot be abused with a large model that blows the memory budget.
+// Access is serialized through g_mutex (same single-slot policy as everything else).
+static llama_model   *g_embd_model   = nullptr;
+static llama_context *g_embd_ctx     = nullptr;
+static std::string    g_embd_path;                 // path of the loaded embedding model ("" = none)
+static int            g_embd_n_ctx   = 2048;       // context/batch size for the embedding model
+// Upper bound on the resident embedding model size. "1B scale or less" per product
+// requirement, with margin so models labelled ~1B that are slightly over are still allowed.
+static constexpr int64_t EMBD_MODEL_MAX_PARAMS = 1500000000LL;
 
 static JavaVM *g_jvm = nullptr;
 // Token listener global ref and method IDs
@@ -220,6 +238,11 @@ static int   g_n_gpu_layers = 0;
 // native memory, avoiding the single large contiguous virtual-address reservation mmap
 // needs — helps very large models load when address space is fragmented.
 static bool  g_use_mmap   = true;
+// Per-image token budget for mtmd (image_max_tokens); 0 = projector default. See setImageMaxTokens.
+static int   g_image_max_tokens = 0;
+// Run the multimodal projector on the GPU. Default false (CPU): the OpenCL image encode spikes GPU
+// memory past the OEM per-process kill threshold. See setMmprojUseGpu.
+static bool  g_mmproj_use_gpu = false;
 
 // DRY sequence breakers default - MUST match Java ConfigurationManager.Configuration.DEFAULT_DRY_SEQUENCE_BREAKERS
 static const char* DEFAULT_DRY_SEQUENCE_BREAKERS = "\\n,:,\",*";
@@ -258,6 +281,23 @@ static std::string g_sampler_order = "";
 
 // Generation length limit: -1 means use remaining context (n_ctx - n_past).
 static int g_n_predict = -1;
+
+// Reasoning (thinking) budget for the next generation, set per request from Java:
+//   -2 = off (thinking not requested), -1 = auto, >= 0 = explicit cap in tokens.
+// Auto/explicit both leave room for the answer: without it a small thinking model could spend the
+// whole context inside <think> and return an empty answer (Qwen3.5-2B, 2026-12-07). When the budget
+// runs out, common_reasoning_budget forces REASONING_BUDGET_MESSAGE + the end tag (budget forcing).
+static int g_reasoning_budget = -2;
+static const char * REASONING_BUDGET_MESSAGE = "\n\n(Thinking budget reached. Answering now.)\n";
+
+// Thinking tags of the loaded model's chat template, derived once per model.
+struct ReasoningTags {
+    bool resolved = false;
+    bool valid = false;
+    std::string start;
+    std::vector<std::string> ends;
+};
+static ReasoningTags g_reasoning_tags;
 
 // KV cache quantization types (GGML type IDs). Default 1 = GGML_TYPE_F16.
 static int g_kv_type_k = 1;
@@ -606,10 +646,44 @@ static jstring new_java_string_utf8(JNIEnv * env, const char * text) {
     return new_java_string_utf8(env, text != nullptr ? std::string(text) : std::string());
 }
 
+// GPT-OSS ("harmony" chat format): every message - including the analysis (reasoning) channel -
+// ends with <|end|>, and the final answer follows in a separate "<|start|>assistant<|channel|>final"
+// message terminated by the EOG token <|return|>. Treating <|end|> as a stop sequence therefore cut
+// generation right after the reasoning ("ends in Thinking"). Set at model load from the vocab.
+static bool g_harmony_format = false;
+
+static bool is_suppressed_stop_sequence(const std::string & seq) {
+    return g_harmony_format && seq == "<|end|>";
+}
+
+static bool vocab_has_single_token(const llama_vocab * vocab, const char * text) {
+    if (vocab == nullptr) {
+        return false;
+    }
+    try {
+        return common_tokenize(vocab, text, false, true).size() == 1;
+    } catch (...) {
+        return false;
+    }
+}
+
+static void update_harmony_format_locked(const char * log_prefix) {
+    const llama_vocab * vocab = g_model ? llama_model_get_vocab(g_model) : nullptr;
+    g_harmony_format = vocab_has_single_token(vocab, "<|channel|>")
+            && vocab_has_single_token(vocab, "<|message|>")
+            && vocab_has_single_token(vocab, "<|return|>");
+    if (g_harmony_format && log_prefix != nullptr) {
+        log_to_file(std::string(log_prefix) + ": harmony (GPT-OSS) chat format detected; <|end|> is not a stop sequence");
+    }
+}
+
 static bool find_stop_sequence(const std::string& text, size_t * stop_pos, std::string * stop_seq) {
     size_t earliest = std::string::npos;
     std::string found;
     for (const auto& seq : DEFAULT_STOP_SEQUENCES) {
+        if (is_suppressed_stop_sequence(seq)) {
+            continue;
+        }
         size_t pos = text.find(seq);
         if (pos != std::string::npos && (earliest == std::string::npos || pos < earliest)) {
             earliest = pos;
@@ -723,6 +797,175 @@ static int32_t detokenize_with_resize(
 
     out_text.resize(n_chars);
     return n_chars;
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 continuity guard (sampling-time constraint).
+// Byte-level BPE splits rare characters into a multi-byte token plus byte-fallback tokens
+// (e.g. 黒 = [E9 BB][92]). On the OpenCL backend the model sometimes picks a non-continuation
+// token after the first part, leaving an incomplete sequence that later decodes to U+FFFD.
+// While a character is incomplete, this guard masks (logit = -inf) every token whose bytes
+// cannot continue it; otherwise it masks tokens that start with a stray continuation byte.
+// Only the logits array is edited, so it works with both the manual chain and common_sampler.
+// ---------------------------------------------------------------------------
+// UTF-8 decoder state with the exact validity rules of utf8_to_utf16_lossy (and RFC 3629):
+// no C0/C1/F5-FF leads, and the first continuation byte after E0/ED/F0/F4 is range-limited
+// (E0: A0-BF, ED: 80-9F, F0: 90-BF, F4: 80-8F). The guard must use the same rules as the
+// decoder, otherwise it lets through a sequence that the decoder then turns into U+FFFD.
+struct Utf8State {
+    int need = 0;                 // continuation bytes still required by the current character
+    unsigned char lo = 0x80;      // allowed range of the next continuation byte
+    unsigned char hi = 0xBF;
+};
+
+// Feeds one byte. Returns false when the byte makes the sequence invalid (state is then undefined).
+static inline bool utf8_step(Utf8State & s, unsigned char b) {
+    if (s.need > 0) {
+        if (b < s.lo || b > s.hi) return false;
+        --s.need;
+        s.lo = 0x80;
+        s.hi = 0xBF;
+        return true;
+    }
+    if (b < 0x80) return true;
+    if (b >= 0xC2 && b <= 0xDF) { s.need = 1; return true; }
+    if (b == 0xE0) { s.need = 2; s.lo = 0xA0; return true; }
+    if ((b >= 0xE1 && b <= 0xEC) || b == 0xEE || b == 0xEF) { s.need = 2; return true; }
+    if (b == 0xED) { s.need = 2; s.hi = 0x9F; return true; }
+    if (b == 0xF0) { s.need = 3; s.lo = 0x90; return true; }
+    if (b >= 0xF1 && b <= 0xF3) { s.need = 3; return true; }
+    if (b == 0xF4) { s.need = 3; s.hi = 0x8F; return true; }
+    return false;  // stray continuation byte, or an invalid lead (C0, C1, F5-FF)
+}
+
+// Whether every byte of piece keeps the sequence valid starting from s (a trailing incomplete
+// character is fine: the next tokens complete it). On success s holds the state after piece.
+static inline bool utf8_feed(Utf8State & s, const std::string & piece) {
+    for (unsigned char b : piece) {
+        if (!utf8_step(s, b)) return false;
+    }
+    return true;
+}
+
+struct Utf8GuardTable {
+    const llama_vocab * vocab = nullptr;
+    std::vector<std::string> pieces;       // detokenized bytes per token (special=false)
+    std::vector<llama_token> cont_tokens;  // tokens whose first byte is a continuation byte
+    std::vector<llama_token> bad_tokens;   // tokens that are invalid from a clean state (masked when no char is open)
+    std::vector<llama_token> fffd_tokens;  // tokens containing U+FFFD (EF BF BD) itself: always masked
+};
+static Utf8GuardTable g_utf8_guard_table;
+
+static inline bool utf8_is_cont(unsigned char b) { return (b & 0xC0) == 0x80; }
+
+static const Utf8GuardTable & utf8_guard_table_for(const llama_vocab * vocab) {
+    Utf8GuardTable & t = g_utf8_guard_table;
+    // The vocab pointer alone is not a safe key: after a model is freed the next model's
+    // llama_vocab can be allocated at the same address, and a stale table sized for the old
+    // vocab then makes apply() write -INFINITY past the end of the new logits buffer (SIGSEGV
+    // right after prefill on a gemma(262k) → Qwen3VL(152k)/Qwen3.5(248k) switch). The table is
+    // also dropped in release_model_locked(); the n_vocab check is a second line of defence.
+    if (t.vocab == vocab && !t.pieces.empty()
+            && (int) t.pieces.size() == llama_vocab_n_tokens(vocab)) {
+        return t;
+    }
+    t = Utf8GuardTable{};
+    t.vocab = vocab;
+    const int n_vocab = llama_vocab_n_tokens(vocab);
+    t.pieces.resize(n_vocab);
+    char buf[256];
+    for (int id = 0; id < n_vocab; ++id) {
+        int n = llama_token_to_piece(vocab, id, buf, (int) sizeof(buf), 0, false);
+        if (n < 0) {
+            std::string big(static_cast<size_t>(-n), '\0');
+            n = llama_token_to_piece(vocab, id, &big[0], (int) big.size(), 0, false);
+            if (n > 0) { big.resize(n); t.pieces[id] = std::move(big); }
+        } else if (n > 0) {
+            t.pieces[id].assign(buf, n);
+        }
+        const std::string & p = t.pieces[id];
+        if (!p.empty() && utf8_is_cont(static_cast<unsigned char>(p[0]))) t.cont_tokens.push_back(id);
+        Utf8State clean;
+        if (!utf8_feed(clean, p)) t.bad_tokens.push_back(id);
+        if (p.find("\xEF\xBF\xBD") != std::string::npos) t.fffd_tokens.push_back(id);
+    }
+    log_to_file("utf8 guard: table built n_vocab=" + std::to_string(n_vocab)
+                + " cont_tokens=" + std::to_string(t.cont_tokens.size())
+                + " bad_tokens=" + std::to_string(t.bad_tokens.size())
+                + " fffd_tokens=" + std::to_string(t.fffd_tokens.size()));
+    return t;
+}
+
+struct Utf8Guard {
+    const Utf8GuardTable * table = nullptr;
+    const llama_vocab * vocab = nullptr;
+    Utf8State state;           // byte state of the text generated so far
+    int n_masked_steps = 0;    // steps where an incomplete character constrained sampling
+    int n_invalid_accepts = 0; // sampled tokens that still broke the sequence (should stay 0)
+    std::vector<char> allowed; // scratch: allowed[id] while a character is open
+
+    explicit Utf8Guard(const llama_vocab * v) : vocab(v) {
+        try { table = &utf8_guard_table_for(v); } catch (...) { table = nullptr; }
+    }
+
+    // Mask the logits of the next position (idx -1) before sampling.
+    void apply(llama_context * ctx) {
+        if (!table || table->pieces.empty()) return;
+        float * logits = llama_get_logits_ith(ctx, -1);
+        if (!logits) return;
+        const int n_vocab = (int) table->pieces.size();
+        // The model can emit the replacement character as a token of its own; never allow it.
+        for (llama_token id : table->fffd_tokens) logits[id] = -INFINITY;
+        if (state.need == 0) {
+            // No character in progress: forbid stray continuation bytes and invalid bytes.
+            for (llama_token id : table->bad_tokens) logits[id] = -INFINITY;
+            return;
+        }
+        // A character is open: only a token that continues it validly (with the exact byte
+        // ranges) may follow, or end-of-generation (the incomplete tail is then dropped).
+        allowed.assign(n_vocab, 0);
+        int n_allowed = 0;
+        for (llama_token id : table->cont_tokens) {
+            Utf8State s = state;
+            if (utf8_feed(s, table->pieces[id]) && std::isfinite(logits[id])) {
+                allowed[id] = 1;
+                ++n_allowed;
+            }
+        }
+        if (n_allowed == 0) return;  // nothing valid to pick: leave sampling untouched
+        for (int id = 0; id < n_vocab; ++id) {
+            if (!allowed[id] && !llama_vocab_is_eog(vocab, id)) logits[id] = -INFINITY;
+        }
+        ++n_masked_steps;
+    }
+
+    // Advance the byte state with the sampled token.
+    void accept(llama_token id) {
+        if (!table || id < 0 || id >= (llama_token) table->pieces.size()) return;
+        Utf8State s = state;
+        if (utf8_feed(s, table->pieces[id])) {
+            state = s;
+            return;
+        }
+        // Should not happen once apply() ran; resync from a clean state so one bad token
+        // does not keep constraining the rest of the generation.
+        ++n_invalid_accepts;
+        state = Utf8State{};
+        for (unsigned char b : table->pieces[id]) {
+            if (!utf8_step(state, b)) state = Utf8State{};
+        }
+    }
+};
+
+// Build a context-free common_batch from a llama_batch. The resulting batch has no
+// llama_batch_ext and cannot be used with get()/llama_process(), but is valid for
+// common_speculative_process() which only reads the tokens[] vector.
+static common_batch llama_batch_to_common_batch(const llama_batch & lb) {
+    common_batch cb;
+    for (int32_t i = 0; i < lb.n_tokens; ++i) {
+        cb.add(lb.token[i], lb.pos[i], lb.seq_id[i][0], lb.logits[i] != 0);
+    }
+    return cb;
 }
 
 struct reusable_token_batch {
@@ -950,10 +1193,7 @@ static void release_speculative_locked(const char * log_prefix) {
     g_ctx_dft = nullptr;
     g_ctx_tgt_rm = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
     g_ctx_dft_rm = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
-    if (g_spec_batch.token != nullptr) {
-        llama_batch_free(g_spec_batch);
-        g_spec_batch = {};
-    }
+    g_spec_batch = common_batch{};  // release batch_ext (RAII via unique_ptr)
     g_spec_prompt.clear();
     if (log_prefix != nullptr) {
         log_to_file(std::string(log_prefix) + ": speculative context freed");
@@ -981,6 +1221,11 @@ static void release_model_locked(const char * log_prefix) {
     }
     llama_model_free(g_model);
     g_model = nullptr;
+    // The UTF-8 guard table caches per-token pieces of this model's vocab (keyed by the vocab
+    // pointer, which the next model may reuse): drop it so it is rebuilt for the next model.
+    g_utf8_guard_table = Utf8GuardTable{};
+    g_reasoning_tags = ReasoningTags{};
+    g_harmony_format = false;
     g_current_model_path.clear();
     // アダプタは model に紐づき、model_free で自動解放される。ハンドルを無効化するだけ。
     g_lora = nullptr;
@@ -988,6 +1233,25 @@ static void release_model_locked(const char * log_prefix) {
     if (log_prefix != nullptr) {
         log_to_file(std::string(log_prefix) + ": model freed");
     }
+}
+
+// Frees the resident embedding model + its context. Independent of the main g_model/g_ctx
+// (the two never share handles), so this can run at any time without disturbing an active
+// chat session. Safe to call when nothing is loaded.
+static void release_embedding_locked(const char * log_prefix) {
+    if (g_embd_ctx) {
+        llama_synchronize(g_embd_ctx);
+        llama_free(g_embd_ctx);
+        g_embd_ctx = nullptr;
+    }
+    if (g_embd_model) {
+        llama_model_free(g_embd_model);
+        g_embd_model = nullptr;
+    }
+    if (!g_embd_path.empty() && log_prefix != nullptr) {
+        log_to_file(std::string(log_prefix) + ": resident embedding model freed (" + g_embd_path + ")");
+    }
+    g_embd_path.clear();
 }
 
 static void release_backend_locked(const char * log_prefix) {
@@ -1053,8 +1317,9 @@ static void maybe_init_speculative_locked(const char * log_prefix) {
         g_ctx_tgt_rm = common_context_can_seq_rm(g_ctx);
         g_ctx_dft_rm = common_context_can_seq_rm(g_ctx_dft);
 
-        // Eval batch for [id_last, draft0..draftN-1] (capacity n_max + 1), single sequence.
-        g_spec_batch = llama_batch_init(g_spec_cp.speculative.draft.n_max + 1, 0, 1);
+        // Eval batch for [id_last, draft0..draftN-1], initialized with target ctx
+        // so get() (→ llama_batch_ext) is valid for llama_process().
+        g_spec_batch = common_batch(g_ctx);
 
         std::ostringstream ss;
         ss << log_prefix << ": MTP speculative decoding enabled (draft="
@@ -1085,7 +1350,7 @@ static bool spec_decode_step_locked(
         common_prompt_checkpoint & ckpt,
         std::vector<llama_token> & out_ids) {
     out_ids.clear();
-    if (!g_spec || !smpl || g_spec_batch.token == nullptr) {
+    if (!g_spec || !smpl) {
         return false;
     }
 
@@ -1123,21 +1388,21 @@ static bool spec_decode_step_locked(
         }
 
         // Build [id_last, draft0..draftN-1] and evaluate on the target.
-        common_batch_clear(g_spec_batch);
+        g_spec_batch.clear();
         std::vector<int> idxs;
         idxs.reserve(draft.size() + 1);
-        common_batch_add(g_spec_batch, id_last, n_past, { 0 }, true);
+        g_spec_batch.add(id_last, n_past, { 0 }, true);
         idxs.push_back(0);
         for (size_t k = 0; k < draft.size(); ++k) {
-            common_batch_add(g_spec_batch, draft[k], n_past + 1 + (llama_pos) k, { 0 }, true);
+            g_spec_batch.add(draft[k], n_past + 1 + (llama_pos) k, { 0 }, true);
             idxs.push_back((int) (k + 1));
         }
-        if (llama_decode(g_ctx, g_spec_batch) != 0) {
+        if (llama_process(g_ctx, LLAMA_PROCESS_TYPE_DECODE, g_spec_batch.get()) != 0) {
             log_to_file("spec_decode_step: target decode failed", GGML_LOG_LEVEL_ERROR);
             return false;
         }
 
-        g_spec_stat_eval += (long) g_spec_batch.n_tokens;  // positions actually decoded
+        g_spec_stat_eval += (long) g_spec_batch.size();  // positions actually decoded
 
         // Feed the decoded batch to the MTP speculator (extracts the nextn hidden states).
         common_speculative_process(g_spec, g_spec_batch);
@@ -1388,11 +1653,33 @@ static void ensure_backend_initialized_locked(const char * log_prefix) {
     log_to_file(ss.str(), backend_count == 0 ? GGML_LOG_LEVEL_ERROR : GGML_LOG_LEVEL_INFO);
 }
 
+// [llama-app] GPU soft kernel loading: ggml-opencl logs "[soft-load]" when a
+// kernel block failed to compile on this driver (the affected ops run on CPU
+// instead of the process exiting). Keep the last summary so Java can tell the user.
+static std::mutex  g_gpu_kernel_warning_mutex;
+static std::string g_gpu_kernel_warning;
+
+static void note_gpu_kernel_warning(const std::string & msg) {
+    if (msg.find("[soft-load]") == std::string::npos) return;
+    std::lock_guard<std::mutex> lk(g_gpu_kernel_warning_mutex);
+    // prefer the final summary line ("N kernel block(s) failed: ...")
+    if (g_gpu_kernel_warning.empty() || msg.find("block(s) failed") != std::string::npos) {
+        g_gpu_kernel_warning = msg;
+        while (!g_gpu_kernel_warning.empty() &&
+               (g_gpu_kernel_warning.back() == '\n' || g_gpu_kernel_warning.back() == '\r')) {
+            g_gpu_kernel_warning.pop_back();
+        }
+    }
+}
+
 // ---------------- llama.cpp ログコールバック ----------------
 // 0.17.1 は llama_log_level ではなく ggml_log_level を使う
 static void llama_log_callback(enum ggml_log_level level, const char * text, void * user_data) {
     (void) user_data;
     try {
+        if (text && level == GGML_LOG_LEVEL_ERROR) {
+            note_gpu_kernel_warning(text);
+        }
         const ggml_log_level effective = normalize_log_level(level);
         if (!should_log(effective)) return;
         std::string msg = text ? text : "";
@@ -1522,11 +1809,14 @@ static std::string initialize_optional_multimodal_support_locked(
         log_to_file(start_ss.str());
 
         mtmd_context_params mparams_mtmd = mtmd_context_params_default();
-        mparams_mtmd.use_gpu = g_n_gpu_layers != 0;
+        mparams_mtmd.use_gpu = g_n_gpu_layers != 0 && g_mmproj_use_gpu;
         mparams_mtmd.print_timings = false;
         mparams_mtmd.n_threads = g_n_threads;
         mparams_mtmd.warmup = true;
-        mparams_mtmd.skip_audio = !enable_audio;
+        if (g_image_max_tokens > 0) {
+            mparams_mtmd.image_max_tokens = g_image_max_tokens;
+        }
+        // skip_audio removed in v0.8.0; audio support is queried via mtmd_support_audio() after init
 
         mtmd_context * mtmd = mtmd_init_from_file(candidate_path.c_str(), g_model, mparams_mtmd);
         if (!mtmd) {
@@ -1620,7 +1910,7 @@ static bool find_stop_sequence_in_list(
     size_t earliest = std::string::npos;
     std::string found;
     for (const auto & seq : stop_sequences) {
-        if (seq.empty()) {
+        if (seq.empty() || is_suppressed_stop_sequence(seq)) {
             continue;
         }
         size_t pos = text.find(seq);
@@ -1695,6 +1985,112 @@ static std::vector<std::string> build_chat_stop_sequences(const common_chat_para
         }
     }
     return stop_sequences;
+}
+
+// ---------------- reasoning budget ----------------
+
+// Thinking start/end tags for the loaded model: ask the chat template (autoparser) once, fall back
+// to <think>/</think> when they are single special tokens of this vocab.
+static const ReasoningTags & reasoning_tags_locked() {
+    if (g_reasoning_tags.resolved || !g_model) {
+        return g_reasoning_tags;
+    }
+    ReasoningTags tags;
+    tags.resolved = true;
+    try {
+        auto tmpls = common_chat_templates_init(g_model, "");
+        common_chat_templates_inputs inputs;
+        common_chat_msg msg;
+        msg.role = "user";
+        msg.content = "hi";
+        inputs.messages = {msg};
+        inputs.enable_thinking = true;
+        inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+        inputs.add_generation_prompt = true;
+        inputs.use_jinja = true;
+        common_chat_params cp = common_chat_templates_apply(tmpls.get(), inputs);
+        if (!cp.thinking_start_tag.empty() && !cp.thinking_end_tags.empty()) {
+            tags.start = cp.thinking_start_tag;
+            tags.ends = cp.thinking_end_tags;
+        }
+    } catch (const std::exception & e) {
+        log_to_file(std::string("reasoning budget: template probe failed: ") + e.what(), GGML_LOG_LEVEL_WARN);
+    }
+    if (tags.start.empty()) {
+        const llama_vocab * vocab = llama_model_get_vocab(g_model);
+        if (common_tokenize(vocab, "<think>", false, true).size() == 1
+                && common_tokenize(vocab, "</think>", false, true).size() == 1) {
+            tags.start = "<think>";
+            tags.ends = {"</think>"};
+        }
+    }
+    tags.valid = !tags.start.empty() && !tags.ends.empty();
+    std::ostringstream ss;
+    ss << "reasoning budget: tags " << (tags.valid ? "start='" + tags.start + "' end='" + tags.ends.front() + "'" : "(none)");
+    log_to_file(ss.str());
+    g_reasoning_tags = tags;
+    return g_reasoning_tags;
+}
+
+// Effective cap for this generation (-1 = no budget sampler). requested: -1 auto, >= 0 explicit.
+static int effective_reasoning_budget(int requested, int max_tokens) {
+    if (requested < -1 || max_tokens <= 0) {
+        return -1;
+    }
+    // Keep a slice of the remaining tokens for the answer itself.
+    const int reserve = std::clamp(max_tokens / 4, std::min(64, max_tokens / 2), 512);
+    const int cap = std::max(0, max_tokens - reserve);
+    return requested < 0 ? cap : std::min(requested, cap);
+}
+
+static bool ends_with_trimmed(const std::string & text, const std::string & suffix) {
+    size_t end = text.size();
+    while (end > 0 && std::isspace(static_cast<unsigned char>(text[end - 1]))) {
+        --end;
+    }
+    return !suffix.empty() && end >= suffix.size() && text.compare(end - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+// Fills the common_sampler reasoning-budget fields. Returns false when no budget applies.
+static bool apply_reasoning_budget_params(common_params_sampling & sp, int budget,
+                                          const std::string & start_tag, const std::vector<std::string> & end_tags) {
+    if (budget < 0 || start_tag.empty() || end_tags.empty() || !g_model) {
+        return false;
+    }
+    const llama_vocab * vocab = llama_model_get_vocab(g_model);
+    sp.reasoning_budget_tokens = budget;
+    sp.reasoning_budget_start = common_tokenize(vocab, start_tag, false, true);
+    sp.reasoning_budget_end.clear();
+    for (const auto & t : end_tags) {
+        if (!t.empty()) {
+            sp.reasoning_budget_end.push_back(common_tokenize(vocab, t, false, true));
+        }
+    }
+    if (sp.reasoning_budget_start.empty() || sp.reasoning_budget_end.empty()) {
+        return false;
+    }
+    llama_tokens forced = common_tokenize(vocab, REASONING_BUDGET_MESSAGE, false, true);
+    forced.insert(forced.end(), sp.reasoning_budget_end.front().begin(), sp.reasoning_budget_end.front().end());
+    sp.reasoning_budget_forced = std::move(forced);
+    sp.reasoning_budget_message = REASONING_BUDGET_MESSAGE;
+    return true;
+}
+
+// Stand-alone budget sampler for the manual chain in generate(). open_in_prompt: the prompt already
+// ends with the start tag (template opened the thinking block), so counting starts immediately.
+static llama_sampler * make_reasoning_budget_sampler(int budget, bool open_in_prompt) {
+    const ReasoningTags & tags = reasoning_tags_locked();
+    common_params_sampling sp;
+    if (!tags.valid || !apply_reasoning_budget_params(sp, budget, tags.start, tags.ends)) {
+        return nullptr;
+    }
+    return common_reasoning_budget_init(
+            llama_model_get_vocab(g_model),
+            {sp.reasoning_budget_start},
+            sp.reasoning_budget_end,
+            sp.reasoning_budget_forced,
+            budget,
+            open_in_prompt ? REASONING_BUDGET_COUNTING : REASONING_BUDGET_IDLE);
 }
 
 // ---------------- download() 用 ----------------
@@ -2238,6 +2634,7 @@ static void llama_jni_free() {
     release_multimodal_locked("llama_jni_free");
     release_context_locked("llama_jni_free");
     release_model_locked("llama_jni_free");
+    release_embedding_locked("llama_jni_free");
     release_backend_locked("llama_jni_free");
     g_current_mmproj_path.clear();
     g_supports_vision = false;
@@ -2568,6 +2965,7 @@ Java_com_micklab_llama_LlamaNative_init(
             } else {
                 ss << "init: model loaded successfully in " << ms << " ms";
                 log_to_file(ss.str());
+                update_harmony_format_locked("init");
             }
         }
         {
@@ -2790,6 +3188,7 @@ Java_com_micklab_llama_LlamaNative_initWithMmproj(
             } else {
                 ss << "initWithMmproj: model loaded successfully in " << ms << " ms";
                 log_to_file(ss.str());
+                update_harmony_format_locked("initWithMmproj");
             }
         }
         {
@@ -2955,6 +3354,29 @@ Java_com_micklab_llama_LlamaNative_setUseMmap(
     std::ostringstream ss;
     ss << "setUseMmap: use_mmap=" << (g_use_mmap ? "true" : "false");
     log_to_file(ss.str());
+}
+
+// Records the per-image token budget for the multimodal projector. Applied at the next
+// initWithMmproj (mtmd_context_params.image_max_tokens); <= 0 keeps the projector default.
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_micklab_llama_LlamaNative_setImageMaxTokens(
+        JNIEnv *, jobject, jint maxTokens
+) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_image_max_tokens = maxTokens > 0 ? static_cast<int>(maxTokens) : 0;
+    log_to_file("setImageMaxTokens: image_max_tokens=" + std::to_string(g_image_max_tokens));
+}
+
+// ---------------- JNI: setMmprojUseGpu ----------------
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_micklab_llama_LlamaNative_setMmprojUseGpu(
+        JNIEnv *, jobject, jboolean useGpu
+) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_mmproj_use_gpu = (useGpu == JNI_TRUE);
+    log_to_file(std::string("setMmprojUseGpu: mmproj_use_gpu=") + (g_mmproj_use_gpu ? "true" : "false"));
 }
 
 // ---------------- JNI: applyLoraAdapter ----------------
@@ -3134,7 +3556,7 @@ Java_com_micklab_llama_LlamaNative_setParameters(
 // ---------------- JNI: setTokenListener ----------------
 extern "C"
 JNIEXPORT void JNICALL
-Java_com_micklab_llama_LlamaNative_setTokenListener(
+Java_com_micklab_llama_LlamaNative_nativeSetTokenListener(
         JNIEnv *env, jobject /*thiz*/, jobject listener) {
     std::lock_guard<std::mutex> lock(g_mutex);
     // Ensure JavaVM stored
@@ -3230,48 +3652,42 @@ Java_com_micklab_llama_LlamaNative_setGrammar(
                                      : "set (" + std::to_string(g_grammar.grammar.size()) + " bytes)"));
 }
 
-// ---------------- JNI: embed ----------------
-// Computes a sentence embedding for `text` with the loaded model and returns JSON
+// ---------------- embedding (shared) ----------------
+// Computes a sentence embedding for `text` with the given model/context and returns JSON
 // {"embedding":[...]} (or {"error":"..."}). For generative (causal) models the per-token
 // hidden states are mean-pooled (pooling_type NONE) and L2-normalized; a dedicated embedding
 // model with mean/cls pooling yields better quality. The KV cache is cleared before and after
-// so an in-progress chat session is not polluted.
-extern "C"
-JNIEXPORT jstring JNICALL
-Java_com_micklab_llama_LlamaNative_embed(
-        JNIEnv * env, jobject, jstring jtext) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_model || !g_ctx) {
-        return new_java_string_utf8(env, "{\"error\":\"model not loaded\"}");
-    }
-    std::string text;
-    if (jtext != nullptr) {
-        const char * c = env->GetStringUTFChars(jtext, nullptr);
-        if (c) { text = c; env->ReleaseStringUTFChars(jtext, c); }
+// so an in-progress session is not polluted. Caller must hold g_mutex. Shared by the main
+// embed() (uses g_model/g_ctx) and embedResident() (uses the resident g_embd_* handles);
+// n_ctx/n_batch are the owning context's limits used to truncate overly long inputs.
+static std::string compute_embedding_json_locked(
+        llama_model * model, llama_context * ctx, int n_ctx, int n_batch, const std::string & text) {
+    if (!model || !ctx) {
+        return "{\"error\":\"model not loaded\"}";
     }
 
-    const llama_vocab * vocab = llama_model_get_vocab(g_model);
+    const llama_vocab * vocab = llama_model_get_vocab(model);
     std::vector<llama_token> tokens = common_tokenize(vocab, text, true, false);
     if (tokens.empty()) {
-        return new_java_string_utf8(env, "{\"error\":\"empty input\"}");
+        return "{\"error\":\"empty input\"}";
     }
-    if ((int) tokens.size() > g_n_ctx) {
-        tokens.resize(g_n_ctx);
+    if ((int) tokens.size() > n_ctx) {
+        tokens.resize(n_ctx);
     }
     // llama_decode asserts n_tokens <= n_batch; truncate so long texts don't SIGABRT.
     // Mean-pooling over the first n_batch tokens is acceptable for embedding quality.
-    if ((int) tokens.size() > g_n_batch) {
-        tokens.resize(g_n_batch);
+    if ((int) tokens.size() > n_batch) {
+        tokens.resize(n_batch);
     }
 
-    const int n_embd = llama_model_n_embd_out(g_model);
+    const int n_embd = llama_model_n_embd_out(model);
     if (n_embd <= 0) {
-        return new_java_string_utf8(env, "{\"error\":\"model has no embedding output\"}");
+        return "{\"error\":\"model has no embedding output\"}";
     }
 
     reusable_token_batch batch((int32_t) tokens.size());
     if (!batch.valid()) {
-        return new_java_string_utf8(env, "{\"error\":\"batch alloc failed\"}");
+        return "{\"error\":\"batch alloc failed\"}";
     }
     batch.batch.n_tokens = (int32_t) tokens.size();
     for (int i = 0; i < (int) tokens.size(); ++i) {
@@ -3279,20 +3695,20 @@ Java_com_micklab_llama_LlamaNative_embed(
         batch.set_token(i, tokens[i], (llama_pos) i, true);
     }
 
-    llama_memory_t mem = llama_get_memory(g_ctx);
+    llama_memory_t mem = llama_get_memory(ctx);
     llama_memory_clear(mem, true);
-    llama_set_embeddings(g_ctx, true);
+    llama_set_embeddings(ctx, true);
 
-    const int rc = llama_decode(g_ctx, batch.batch);
+    const int rc = llama_decode(ctx, batch.batch);
 
     std::vector<float> pooled(n_embd, 0.0f);
     bool ok = (rc >= 0);
     if (ok) {
-        const enum llama_pooling_type pooling = llama_pooling_type(g_ctx);
+        const enum llama_pooling_type pooling = llama_pooling_type(ctx);
         if (pooling == LLAMA_POOLING_TYPE_NONE) {
             int counted = 0;
             for (int i = 0; i < (int) tokens.size(); ++i) {
-                const float * e = llama_get_embeddings_ith(g_ctx, i);
+                const float * e = llama_get_embeddings_ith(ctx, i);
                 if (e == nullptr) continue;
                 for (int d = 0; d < n_embd; ++d) pooled[d] += e[d];
                 ++counted;
@@ -3303,7 +3719,7 @@ Java_com_micklab_llama_LlamaNative_embed(
                 ok = false;
             }
         } else {
-            const float * e = llama_get_embeddings_seq(g_ctx, 0);
+            const float * e = llama_get_embeddings_seq(ctx, 0);
             if (e != nullptr) {
                 for (int d = 0; d < n_embd; ++d) pooled[d] = e[d];
             } else {
@@ -3313,11 +3729,11 @@ Java_com_micklab_llama_LlamaNative_embed(
     }
 
     // restore generation mode and drop the scratch tokens from the KV cache
-    llama_set_embeddings(g_ctx, false);
+    llama_set_embeddings(ctx, false);
     llama_memory_clear(mem, true);
 
     if (!ok) {
-        return new_java_string_utf8(env, "{\"error\":\"embedding decode failed\"}");
+        return "{\"error\":\"embedding decode failed\"}";
     }
 
     std::vector<float> normed(n_embd, 0.0f);
@@ -3333,7 +3749,139 @@ Java_com_micklab_llama_LlamaNative_embed(
         out += buf;
     }
     out += "]}";
-    return new_java_string_utf8(env, out);
+    return out;
+}
+
+// ---------------- JNI: embed ----------------
+// Embeds using the main chat model (g_model/g_ctx). See compute_embedding_json_locked.
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_micklab_llama_LlamaNative_embed(
+        JNIEnv * env, jobject, jstring jtext) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    std::string text;
+    if (jtext != nullptr) {
+        const char * c = env->GetStringUTFChars(jtext, nullptr);
+        if (c) { text = c; env->ReleaseStringUTFChars(jtext, c); }
+    }
+    return new_java_string_utf8(env, compute_embedding_json_locked(g_model, g_ctx, g_n_ctx, g_n_batch, text));
+}
+
+// ---------------- JNI: loadEmbeddingModel ----------------
+// Loads a dedicated small embedding model into the resident slot (g_embd_*), independent of
+// the main chat model. CPU-only + mmap (weights stay file-backed; no GPU VRAM contention).
+// Rejects models larger than EMBD_MODEL_MAX_PARAMS. Returns "ok" | "already-loaded" |
+// error string. Re-loading the same path is a no-op.
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_micklab_llama_LlamaNative_loadEmbeddingModel(
+        JNIEnv * env, jobject, jstring jpath) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+
+    std::string path;
+    if (jpath != nullptr) {
+        const char * c = env->GetStringUTFChars(jpath, nullptr);
+        if (c) { path = c; env->ReleaseStringUTFChars(jpath, c); }
+    }
+    if (path.empty()) {
+        return new_java_string_utf8(env, "empty path");
+    }
+    if (path == g_embd_path && g_embd_model && g_embd_ctx) {
+        return new_java_string_utf8(env, "already-loaded");
+    }
+
+    // Replacing whatever resident model was there before.
+    release_embedding_locked("loadEmbeddingModel");
+    ensure_backend_initialized_locked("loadEmbeddingModel");
+    if (ggml_backend_reg_count() == 0) {
+        return new_java_string_utf8(env, "no ggml backends registered");
+    }
+
+    // Pure-CPU model params. An explicit empty (NULL-terminated) device list forces CPU layer
+    // placement (mirrors the main CPU path) so no auto-registered accelerator steals layers.
+    // static so the pointer handed to llama via mparams.devices outlives the load call (same
+    // reason the main path uses the persistent g_accel_devices); safe because g_mutex is held.
+    static ggml_backend_dev_t embd_devices[1] = { nullptr };
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 0;
+    mparams.devices      = embd_devices;
+    mparams.load_mode    = LLAMA_LOAD_MODE_MMAP;  // file-backed weights (anon-RSS friendly)
+    mparams.load_mtp     = false;
+
+    llama_model * model = llama_model_load_from_file(path.c_str(), mparams);
+    if (!model) {
+        log_to_file("loadEmbeddingModel: model load failed path=" + path, GGML_LOG_LEVEL_ERROR);
+        return new_java_string_utf8(env, "embedding model load failed");
+    }
+
+    // Enforce the <=~1B resident-size guard now that the true param count is known.
+    const int64_t n_params = llama_model_n_params(model);
+    if (n_params > EMBD_MODEL_MAX_PARAMS) {
+        std::ostringstream ss;
+        ss << "loadEmbeddingModel: model too large for resident slot (" << n_params
+           << " params > " << EMBD_MODEL_MAX_PARAMS << ") path=" << path;
+        log_to_file(ss.str(), GGML_LOG_LEVEL_ERROR);
+        llama_model_free(model);
+        return new_java_string_utf8(env, "embedding model too large (>1B params)");
+    }
+
+    // Embedding context: pooling enabled, batch large enough to hold the whole input in one
+    // decode (pooled models require n_tokens <= n_batch/n_ubatch). Threads follow the global.
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx           = g_embd_n_ctx;
+    cparams.n_batch         = g_embd_n_ctx;
+    cparams.n_ubatch        = g_embd_n_ctx;
+    cparams.n_threads       = g_n_threads;
+    cparams.n_threads_batch = g_n_threads;
+    cparams.embeddings      = true;   // produce embeddings; pooling_type stays model default
+    cparams.no_perf         = false;
+
+    llama_context * ctx = llama_init_from_model(model, cparams);
+    if (!ctx) {
+        log_to_file("loadEmbeddingModel: context creation failed path=" + path, GGML_LOG_LEVEL_ERROR);
+        llama_model_free(model);
+        return new_java_string_utf8(env, "embedding context creation failed");
+    }
+
+    g_embd_model = model;
+    g_embd_ctx   = ctx;
+    g_embd_path  = path;
+    {
+        std::ostringstream ss;
+        ss << "loadEmbeddingModel: resident embedding model loaded (" << n_params
+           << " params, n_ctx=" << g_embd_n_ctx << ") path=" << path;
+        log_to_file(ss.str());
+    }
+    return new_java_string_utf8(env, "ok");
+}
+
+// ---------------- JNI: embedResident ----------------
+// Embeds using the resident embedding model (g_embd_*) without touching the main chat model.
+// Returns {"error":"embedding model not loaded"} if no resident model is set.
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_micklab_llama_LlamaNative_embedResident(
+        JNIEnv * env, jobject, jstring jtext) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_embd_model || !g_embd_ctx) {
+        return new_java_string_utf8(env, "{\"error\":\"embedding model not loaded\"}");
+    }
+    std::string text;
+    if (jtext != nullptr) {
+        const char * c = env->GetStringUTFChars(jtext, nullptr);
+        if (c) { text = c; env->ReleaseStringUTFChars(jtext, c); }
+    }
+    return new_java_string_utf8(env,
+            compute_embedding_json_locked(g_embd_model, g_embd_ctx, g_embd_n_ctx, g_embd_n_ctx, text));
+}
+
+// ---------------- JNI: unloadEmbeddingModel ----------------
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_micklab_llama_LlamaNative_unloadEmbeddingModel(
+        JNIEnv * /*env*/, jobject) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    release_embedding_locked("unloadEmbeddingModel");
 }
 
 // ---------------- JNI: cancelGeneration ----------------
@@ -3479,6 +4027,25 @@ static bool tokenize_add_special_flag(const llama_vocab * vocab) {
     return true;
 }
 
+// Tokens kept free at the end of the context (MTP drafts, end-of-turn tokens).
+static constexpr int CTX_SAFETY_MARGIN = 32;
+
+// How many tokens may still be generated after a prompt that occupies kv_prompt_tokens KV cells.
+// n_predict (> 0) is honoured but never allowed to run past the context.
+static int generation_token_budget(int kv_prompt_tokens) {
+    const int remaining = g_n_ctx - kv_prompt_tokens - CTX_SAFETY_MARGIN;
+    if (remaining <= 0) return 0;
+    return g_n_predict > 0 ? std::min(g_n_predict, remaining) : remaining;
+}
+
+// CTX_TOO_SMALL message (parsed by ModelManager.CTX_TOO_SMALL_PATTERN) for a prompt that fits the
+// KV cache but leaves no room to generate. need = prompt + safety margin + a minimal answer.
+static std::string ctx_no_room_for_generation_message(int kv_prompt_tokens) {
+    return "CTX_TOO_SMALL need=" + std::to_string(kv_prompt_tokens + CTX_SAFETY_MARGIN + 64)
+         + " have=" + std::to_string(g_n_ctx)
+         + " (prompt leaves no room in context for generation; increase Context Size)";
+}
+
 static bool prefill_text_prompt_locked(
         const llama_vocab * vocab,
         const std::string & prompt,
@@ -3548,7 +4115,7 @@ static bool prefill_text_prompt_locked(
         }
         // MTP: feed every prompt ubatch to the speculator so its head accumulates the
         // target hidden states it drafts from (no-op when MTP is disabled).
-        if (g_spec) { common_speculative_process(g_spec, prompt_batch.batch); }
+        if (g_spec) { common_speculative_process(g_spec, llama_batch_to_common_batch(prompt_batch.batch)); }
     }
 
     log_to_file("generate: prefill complete n_prompt_tokens=" + std::to_string(n_tokens));
@@ -3678,7 +4245,7 @@ static bool prefill_multimodal_prompt_locked(
         // optional video_ctx) and takes a `placeholder` flag. We only decode real
         // image/audio buffers here (video is not fed through this path), so pass
         // placeholder=false and take the bitmap; video_ctx is null for these inputs.
-        mtmd_bitmap * bitmap = mtmd_helper_bitmap_init_from_buf(g_mtmd, file.data(), file.size(), false).bitmap;
+        mtmd_bitmap * bitmap = mtmd_helper_bitmap_init_from_buf(g_mtmd, file.data(), file.size(), false, mtmd_helper_init_opt_default()).bitmap;
         if (!bitmap) {
             error_message = "failed to decode multimodal input";
             cleanup();
@@ -3825,6 +4392,9 @@ static jstring generate_locked(
     }
 
     g_cancel_generation.store(false);
+    // Per-request value: consume it so a later caller that does not set it gets "off".
+    const int rb_requested = g_reasoning_budget;
+    g_reasoning_budget = -2;
 
     {
         std::ostringstream ss;
@@ -3836,7 +4406,6 @@ static jstring generate_locked(
         log_to_file(std::string("generate: prompt=\n") + prompt, GGML_LOG_LEVEL_DEBUG);
     }
 
-    const int max_tokens = (g_n_predict > 0) ? g_n_predict : (g_n_ctx - 32);
     std::string context_error;
     if (!reset_generation_context_locked("generate", context_error)) {
         log_to_file(std::string("generate: ") + context_error, GGML_LOG_LEVEL_ERROR);
@@ -3885,6 +4454,49 @@ static jstring generate_locked(
 
     const llama_pos generation_base_pos = n_past;
     const int n_vocab = llama_vocab_n_tokens(vocab);
+    // KV cells actually occupied by the prompt. For M-RoPE models (Qwen-VL) an image chunk advances
+    // the position (n_past) by far fewer steps than the tokens it writes into the KV cache, so the
+    // context budget must be judged by token count, not by position — otherwise generation runs the
+    // KV cache full and llama_decode fails ("decode failed (generation)").
+    const int kv_prompt_tokens = static_cast<int>(n_prompt_tokens);
+    const int max_tokens = generation_token_budget(kv_prompt_tokens);
+    if (max_tokens <= 0) {
+        // Same structured form as the prefill pre-check, so the Java layer can auto-promote n_ctx
+        // and retry. Not pushed to the token stream (see the prefill failure branch above).
+        const std::string errmsg = ctx_no_room_for_generation_message(kv_prompt_tokens);
+        log_to_file("generate: " + errmsg, GGML_LOG_LEVEL_WARN);
+        return new_java_string_utf8(env, errmsg);
+    }
+    if (has_media) {
+        std::ostringstream ss;
+        ss << "generate: kv_prompt_tokens=" << kv_prompt_tokens << " n_past(pos)=" << n_past
+           << " n_ctx=" << g_n_ctx << " max_tokens=" << max_tokens;
+        log_to_file(ss.str());
+    }
+
+    // Reasoning budget (thinking requested): cap the <think> block so the answer always gets room.
+    const int rb_budget = effective_reasoning_budget(rb_requested, max_tokens);
+    bool rb_open_in_prompt = false;
+    if (rb_budget >= 0) {
+        const ReasoningTags & tags = reasoning_tags_locked();
+        rb_open_in_prompt = tags.valid && ends_with_trimmed(prompt, tags.start);
+        std::ostringstream ss;
+        ss << "generate: reasoning budget=" << rb_budget << " (requested=" << rb_requested
+           << ", max_tokens=" << max_tokens << ", open_in_prompt=" << (rb_open_in_prompt ? 1 : 0)
+           << ", tags=" << (tags.valid ? 1 : 0) << ")";
+        log_to_file(ss.str());
+    }
+    auto apply_generate_reasoning_budget = [&](common_params_sampling & sp) {
+        if (rb_budget < 0) {
+            return;
+        }
+        const ReasoningTags & tags = reasoning_tags_locked();
+        if (tags.valid && apply_reasoning_budget_params(sp, rb_budget, tags.start, tags.ends) && rb_open_in_prompt) {
+            // common_sampler_init feeds generation_prompt to the budget sampler as prefill, which
+            // moves it to COUNTING exactly as if the model had emitted the start tag itself.
+            sp.generation_prompt = tags.start;
+        }
+    };
 
     // Structured output: when a grammar is active, use common_sampler — the proven path that
     // correctly applies GBNF / JSON-schema grammars (same as generateOpenAiChatCompletion). A raw
@@ -3902,6 +4514,7 @@ static jstring generate_locked(
             common_params_sampling sp = build_chat_sampling_params_locked(common_chat_params{});
             sp.grammar = g_grammar;
             sp.grammar_lazy = false;
+            apply_generate_reasoning_budget(sp);
             gsmpl.reset(common_sampler_init(g_model, sp));
         } catch (const std::exception & e) {
             const std::string errmsg = std::string("invalid structured-output constraint: ") + e.what();
@@ -3920,6 +4533,14 @@ static jstring generate_locked(
     if (!gsmpl) {
     auto sparams = llama_sampler_chain_default_params();
     smpl = llama_sampler_chain_init(sparams);
+
+    // Reasoning budget first: once exhausted it masks every token but the forced end sequence,
+    // so the samplers below can only pick that token.
+    if (rb_budget >= 0) {
+        if (llama_sampler * rb = make_reasoning_budget_sampler(rb_budget, rb_open_in_prompt)) {
+            llama_sampler_chain_add(smpl, rb);
+        }
+    }
 
     if (g_penalty_last_n > 0 && (g_penalty_repeat != 1.0f || g_penalty_freq != 0.0f || g_penalty_present != 0.0f)) {
         // b10621/v0.3.0 re-added n_vocab as the leading argument.
@@ -4022,6 +4643,7 @@ static jstring generate_locked(
         try {
             // common_sampler_init takes params by non-const ref, so bind to an lvalue.
             common_params_sampling sp = build_chat_sampling_params_locked(common_chat_params{});
+            apply_generate_reasoning_budget(sp);
             gsmpl.reset(common_sampler_init(g_model, sp));
         } catch (...) { gsmpl.reset(); }
     }
@@ -4045,6 +4667,7 @@ static jstring generate_locked(
     std::vector<llama_token> out_tokens;
     out_tokens.reserve(max_tokens);
     std::string prev_text;
+    Utf8Guard utf8_guard(vocab);
     bool logged_first_sampling_step = false;
     bool logged_first_decode_step = false;
     const int64_t gen_wall_t0_us = ggml_time_us();  // wall-clock start of generation
@@ -4064,6 +4687,7 @@ static jstring generate_locked(
             if (spec_bootstrap) {
                 // First output token: sample from the prefill logits. Its id seeds the
                 // first speculative step (which decodes it), so it is NOT decoded here.
+                utf8_guard.apply(g_ctx);
                 id = common_sampler_sample(gsmpl.get(), g_ctx, -1);
                 common_sampler_accept(gsmpl.get(), id, true);
                 spec_id_last = id;
@@ -4081,14 +4705,18 @@ static jstring generate_locked(
                 id = spec_buf[spec_pos++];
             }
         } else {
+            utf8_guard.apply(g_ctx);
             id = gsmpl ? common_sampler_sample(gsmpl.get(), g_ctx, -1)
                        : llama_sampler_sample(smpl, g_ctx, -1);
             if (gsmpl) {
                 common_sampler_accept(gsmpl.get(), id, true);
-            } else {
-                llama_sampler_accept(smpl, id);
             }
+            // Manual chain: llama_sampler_sample() already accepts the token into the chain.
+            // A second llama_sampler_accept() fed every token twice: penalty/DRY histories were
+            // doubled, and the reasoning-budget sampler counted 2 per token and advanced its forced
+            // sequence by 2, skipping the end tag so thinking never closed (found 2026-12-07).
         }
+        utf8_guard.accept(id);
         if (i == 0) {
             log_to_file("generate: first token sampled id=" + std::to_string(id));
         }
@@ -4097,7 +4725,7 @@ static jstring generate_locked(
         }
 
         out_tokens.push_back(id);
-        if (generation_base_pos + static_cast<llama_pos>(out_tokens.size()) >= g_n_ctx - 32) {
+        if (kv_prompt_tokens + static_cast<int>(out_tokens.size()) >= g_n_ctx - CTX_SAFETY_MARGIN) {
             log_to_file("generate: reached ctx safety limit, stopping early");
             break;
         }
@@ -4178,6 +4806,10 @@ static jstring generate_locked(
     }
 
     log_generation_perf("generate");
+    if (utf8_guard.n_masked_steps > 0 || utf8_guard.n_invalid_accepts > 0) {
+        log_to_file("generate: utf8 guard constrained " + std::to_string(utf8_guard.n_masked_steps) + " step(s)"
+                    + " invalid_accepts=" + std::to_string(utf8_guard.n_invalid_accepts));
+    }
     if (use_spec) {
         // llama_perf attributes MTP's multi-token draft batches to prompt-eval (n_p_eval),
         // so its gen tok/s reads ~0. Report/store the real wall-clock generation speed.
@@ -4235,6 +4867,10 @@ static jstring generate_openai_chat_completion_locked(
     }
 
     g_cancel_generation.store(false);
+    // Per-request reasoning budget (see g_reasoning_budget). Thinking on without an explicit cap
+    // means auto; thinking off means no budget sampler at all.
+    const int rb_requested = enable_thinking ? (g_reasoning_budget >= 0 ? g_reasoning_budget : -1) : -2;
+    g_reasoning_budget = -2;
 
     try {
         // b10621/v0.3.0 replaced nlohmann::json with the common_json abstraction in the
@@ -4251,7 +4887,8 @@ static jstring generate_openai_chat_completion_locked(
 
         if (!tool_choice_json.is_null()) {
             if (tool_choice_json.is_string()) {
-                tool_choice = common_chat_tool_choice_parse_oaicompat(tool_choice_json.get<std::string>());
+                // v1.1.0: takes the JSON value (+ tools for named/allowed_tools choices).
+                tool_choice = common_chat_tool_choice_parse_oaicompat(common_json::parse(tool_choice_json.dump()), tools);
             } else if (tool_choice_json.is_object()) {
                 if (tool_choice_json.value("type", std::string()) != "function") {
                     throw std::runtime_error("unsupported tool_choice object type");
@@ -4306,12 +4943,19 @@ static jstring generate_openai_chat_completion_locked(
         }
 
         common_chat_parser_params parser_params(chat_params);
-        parser_params.parse_tool_calls = true;
+        // parse_tool_calls removed in v0.8.0; tool-call parsing is now always active when
+        // the template format supports it (governed by common_chat_format).
         if (!chat_params.parser.empty()) {
-            parser_params.parser.load(chat_params.parser);
+            parser_params.parser = chat_params.parser;  // direct assignment; load() removed in v0.8.0
         }
+        // v1.1.0: the PEG parser matches special tokens (<tool_call>, </think>, <|tool_call>, ...)
+        // by token id (common_peg_token_parser), not by text.  A text-only common_chat_input has
+        // LLAMA_TOKEN_NULL everywhere, so every token-level rule fails and tool calls come back
+        // as plain content.  Give the generation prompt its token ids, like common_chat_session.
+        parser_params.generation_prompt = common_chat_input_tokenize(
+                llama_model_get_vocab(g_model), chat_params.generation_prompt);
 
-        const std::string & prompt = chat_params.prompt;
+        const std::string prompt = chat_params.prompt.str();  // common_chat_prompt → string (v0.8.0)
         const auto stop_sequences = build_chat_stop_sequences(chat_params);
 
         if (is_max_debug_mode()) {
@@ -4352,34 +4996,50 @@ static jstring generate_openai_chat_completion_locked(
             return build_error("prompt exceeds context");
         }
 
+        const llama_pos generation_base_pos = n_past;
+        // Budget by KV tokens, not M-RoPE position (see generate()).
+        const int kv_prompt_tokens = static_cast<int>(n_prompt_tokens);
+        const int max_tokens = generation_token_budget(kv_prompt_tokens);
+        if (max_tokens <= 0) {
+            return build_error(ctx_no_room_for_generation_message(kv_prompt_tokens));
+        }
+
         common_params_sampling sampling_params = build_chat_sampling_params_locked(chat_params);
+        const int rb_budget = effective_reasoning_budget(rb_requested, max_tokens);
+        if (apply_reasoning_budget_params(sampling_params, rb_budget,
+                                          chat_params.thinking_start_tag, chat_params.thinking_end_tags)) {
+            std::ostringstream ss;
+            ss << "generateOpenAiChatCompletion: reasoning budget=" << rb_budget
+               << " (max_tokens=" << max_tokens << ")";
+            log_to_file(ss.str());
+        }
         common_sampler_ptr sampler(common_sampler_init(g_model, sampling_params));
         if (!sampler) {
             return build_error("failed to initialize sampler");
         }
-
-        const llama_pos generation_base_pos = n_past;
-        const int max_tokens = (g_n_predict > 0) ? g_n_predict : (g_n_ctx - (int)n_past - 32);
 
         std::string output;
         output.reserve(std::max(max_tokens, 1) * 4);
         std::vector<llama_token> out_tokens;
         out_tokens.reserve(std::max(max_tokens, 1));
         std::string prev_text;
+        Utf8Guard utf8_guard(vocab);
 
         for (int i = 0; i < max_tokens; ++i) {
             if (g_cancel_generation.load()) {
                 break;
             }
 
+            utf8_guard.apply(g_ctx);
             const llama_token id = common_sampler_sample(sampler.get(), g_ctx, -1);
             common_sampler_accept(sampler.get(), id, true);
+            utf8_guard.accept(id);
             if (llama_vocab_is_eog(vocab, id)) {
                 break;
             }
 
             out_tokens.push_back(id);
-            if (generation_base_pos + static_cast<llama_pos>(out_tokens.size()) >= g_n_ctx - 32) {
+            if (kv_prompt_tokens + static_cast<int>(out_tokens.size()) >= g_n_ctx - CTX_SAFETY_MARGIN) {
                 log_to_file("generateOpenAiChatCompletion: reached ctx safety limit, stopping early");
                 break;
             }
@@ -4431,7 +5091,9 @@ static jstring generate_openai_chat_completion_locked(
 
         common_chat_msg parsed_msg;
         try {
-            parsed_msg = common_chat_parse(output, false, parser_params);
+            // Re-tokenize (parse_special) so special-token pieces carry their ids; falls back to
+            // text-only internally if the pieces do not round-trip.
+            parsed_msg = common_chat_parse(common_chat_input_tokenize(vocab, output), false, parser_params);
         } catch (const std::exception & e) {
             log_to_file(std::string("generateOpenAiChatCompletion: parser fallback: ") + e.what(), GGML_LOG_LEVEL_WARN);
             parsed_msg.content = output;
@@ -4565,6 +5227,36 @@ Java_com_micklab_llama_LlamaNative_free(
 }
 
 // ---------------- JNI: getChatTemplate ----------------
+// Test hook for the OpenCL soft kernel loading: sets GGML_OPENCL_FORCE_FAIL (block
+// tags to fail on purpose). Takes effect when the OpenCL kernels are next built,
+// i.e. the first GPU load of a fresh process. Empty string clears it.
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_micklab_llama_LlamaNative_setOpenclForceFail(
+        JNIEnv *env, jobject /*thiz*/, jstring jblocks
+) {
+    std::string blocks;
+    if (jblocks) {
+        const char * c = env->GetStringUTFChars(jblocks, nullptr);
+        if (c) { blocks = c; env->ReleaseStringUTFChars(jblocks, c); }
+    }
+    if (blocks.empty()) {
+        unsetenv("GGML_OPENCL_FORCE_FAIL");
+    } else {
+        setenv("GGML_OPENCL_FORCE_FAIL", blocks.c_str(), 1);
+        log_to_file("setOpenclForceFail: GGML_OPENCL_FORCE_FAIL=" + blocks, GGML_LOG_LEVEL_WARN);
+    }
+}
+
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_micklab_llama_LlamaNative_getGpuKernelWarning(
+        JNIEnv *env, jobject /*thiz*/
+) {
+    std::lock_guard<std::mutex> lk(g_gpu_kernel_warning_mutex);
+    return env->NewStringUTF(g_gpu_kernel_warning.c_str());
+}
+
 extern "C"
 JNIEXPORT jstring JNICALL
 Java_com_micklab_llama_LlamaNative_getChatTemplate(
@@ -4783,6 +5475,16 @@ Java_com_micklab_llama_LlamaNative_setNPredict(JNIEnv *, jobject, jint n) {
     log_to_file(ss.str());
 }
 
+// ---------------- JNI: setReasoningBudget ----------------
+// -2 = thinking off, -1 = auto (leave room for the answer), >= 0 = explicit token cap.
+// Consumed by the next generation (reset to -2 afterwards).
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_micklab_llama_LlamaNative_setReasoningBudget(JNIEnv *, jobject, jint n) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_reasoning_budget = std::max(-2, (int) n);
+}
+
 // ---------------- JNI: setKvCacheType ----------------
 extern "C"
 JNIEXPORT void JNICALL
@@ -4866,6 +5568,7 @@ JNI_OnUnload(JavaVM *, void *) {
     release_multimodal_locked("JNI_OnUnload");
     release_context_locked("JNI_OnUnload");
     release_model_locked("JNI_OnUnload");
+    release_embedding_locked("JNI_OnUnload");
     g_current_mmproj_path.clear();
     g_supports_vision = false;
     g_supports_audio = false;

@@ -20,12 +20,32 @@ public final class PendingModelLoadStore {
         private final String modelPath;
         private final String modelUrl;
         private final long createdAtMs;
+        /** ConfigurationManager.Configuration.BACKEND_*, or -1 when not recorded. */
+        private final int backendType;
+        /** gpuOffloadLayers at load time (-1 = all), or {@link #UNKNOWN_LAYERS}. */
+        private final int gpuLayers;
 
-        private PendingLoad(String configName, String modelPath, String modelUrl, long createdAtMs) {
+        private PendingLoad(String configName, String modelPath, String modelUrl, long createdAtMs,
+                            int backendType, int gpuLayers) {
             this.configName = configName != null ? configName : "";
             this.modelPath = modelPath != null ? modelPath : "";
             this.modelUrl = modelUrl != null ? modelUrl : "";
             this.createdAtMs = createdAtMs;
+            this.backendType = backendType;
+            this.gpuLayers = gpuLayers;
+        }
+
+        public int getBackendType() {
+            return backendType;
+        }
+
+        public int getGpuLayers() {
+            return gpuLayers;
+        }
+
+        /** True when the interrupted load was asking for GPU (OpenCL) offload. */
+        public boolean wasGpuLoad() {
+            return backendType == ConfigurationManager.Configuration.BACKEND_GPU && gpuLayers != 0 && gpuLayers != UNKNOWN_LAYERS;
         }
 
         public String getConfigName() {
@@ -52,10 +72,18 @@ public final class PendingModelLoadStore {
         }
     }
 
+    public static final int UNKNOWN_LAYERS = Integer.MIN_VALUE;
+
     private PendingModelLoadStore() {
     }
 
     public static void writePendingLoad(Context context, String configName, String modelPath, String modelUrl)
+            throws IOException, JSONException {
+        writePendingLoad(context, configName, modelPath, modelUrl, -1, UNKNOWN_LAYERS);
+    }
+
+    public static void writePendingLoad(Context context, String configName, String modelPath, String modelUrl,
+                                        int backendType, int gpuLayers)
             throws IOException, JSONException {
         File markerFile = getMarkerFile(context);
         File tempFile = getTempMarkerFile(context);
@@ -69,6 +97,10 @@ public final class PendingModelLoadStore {
         json.put("modelPath", modelPath != null ? modelPath : "");
         json.put("modelUrl", modelUrl != null ? modelUrl : "");
         json.put("createdAtMs", System.currentTimeMillis());
+        json.put("backendType", backendType);
+        if (gpuLayers != UNKNOWN_LAYERS) {
+            json.put("gpuLayers", gpuLayers);
+        }
 
         try (FileWriter writer = new FileWriter(tempFile, false)) {
             writer.write(json.toString(2));
@@ -104,7 +136,9 @@ public final class PendingModelLoadStore {
                 json.optString("configName", ""),
                 json.optString("modelPath", ""),
                 json.optString("modelUrl", ""),
-                json.optLong("createdAtMs", 0L));
+                json.optLong("createdAtMs", 0L),
+                json.optInt("backendType", -1),
+                json.has("gpuLayers") ? json.optInt("gpuLayers", UNKNOWN_LAYERS) : UNKNOWN_LAYERS);
     }
 
     public static void deletePendingLoad(Context context) throws IOException {
