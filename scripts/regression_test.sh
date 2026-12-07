@@ -842,8 +842,10 @@ else
   fail "/v1/chat/completions max_tokens=8 [$SAMP_M]" "${resp:0:200}"
 fi
 
-# top_p / top_k via options
-body=$(jq -n --arg m "$SAMP_M" '{model:$m, stream:false,
+# top_p / top_k via options. think:false: this checks that the sampling options are accepted,
+# not reasoning — with thinking on, a thinking model at default temperature can spend the whole
+# token budget in <think> and return empty content (flaky FAIL, 2026-12-07 Qwen3.5-2B).
+body=$(jq -n --arg m "$SAMP_M" '{model:$m, stream:false, think:false,
   messages:[{role:"user",content:"Say one word."}],
   options:{top_p:0.9, top_k:40, repeat_penalty:1.1}}')
 resp=$(_post "/api/chat" "$body" 2>/dev/null || true)
