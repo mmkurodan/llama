@@ -2316,7 +2316,13 @@ public class MainActivity extends Activity {
         filter.addAction(OllamaForegroundService.ACTION_LOG);
         filter.addAction(OllamaForegroundService.ACTION_STATUS_CHANGED);
         filter.addAction(OllamaForegroundService.ACTION_APP_EXITING);
-        registerReceiver(serviceReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        // The (receiver, filter, flags) overload is API 26+: calling it on Android 7.x (minSdk 24)
+        // throws NoSuchMethodError in onResume. Before API 33 the flag is not enforced anyway.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            registerReceiver(serviceReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(serviceReceiver, filter);
+        }
         
         // Update service status when returning to the activity
         isServiceRunning = isServiceRunning(OllamaForegroundService.class);
