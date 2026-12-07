@@ -855,8 +855,8 @@ else
   fail "/api/chat top_p top_k repeat_penalty [$SAMP_M]" "${resp:0:200}"
 fi
 
-# system prompt via /api/chat messages
-body=$(jq -n --arg m "$SAMP_M" '{model:$m, stream:false,
+# system prompt via /api/chat messages (think:false: same flakiness as the top_p test above)
+body=$(jq -n --arg m "$SAMP_M" '{model:$m, stream:false, think:false,
   messages:[
     {role:"system", content:"You always respond with exactly the word PONG."},
     {role:"user", content:"ping"}
@@ -867,6 +867,20 @@ if _has "$resp" '.message.content | type == "string" and length > 0'; then
   pass "/api/chat system prompt [$SAMP_M] → \"$content\""
 else
   fail "/api/chat system prompt [$SAMP_M]" "${resp:0:200}"
+fi
+
+# Reasoning budget: think:true with a tiny explicit cap must still produce an answer — the native
+# budget sampler forces the end-of-thinking tag after N tokens instead of letting the model think
+# until the context runs out (empty content). Thinking may be absent if the model skips it.
+body=$(jq -n --arg m "$SAMP_M" '{model:$m, stream:false, think:true, reasoning_budget_tokens:16,
+  messages:[{role:"user",content:"Explain in detail, step by step, why the sky is blue. Then answer: what colour is the sky? One word."}],
+  options:{num_predict:256}}')
+resp=$(_post "/api/chat" "$body" 2>/dev/null || true)
+if _has "$resp" '.message.content | type == "string" and length > 0'; then
+  tlen=$(_get_str "$resp" '(.message.thinking // "") | length')
+  pass "/api/chat think:true reasoning_budget_tokens=16 [$SAMP_M] → content ok, thinking=${tlen} chars"
+else
+  fail "/api/chat think:true reasoning_budget_tokens=16 [$SAMP_M]" "${resp:0:200}"
 fi
 fi  # _section_enabled 10
 

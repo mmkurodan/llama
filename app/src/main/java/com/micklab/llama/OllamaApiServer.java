@@ -2882,6 +2882,37 @@ public class OllamaApiServer {
         try {
             modelManager.getLlama().setNPredict(effective);
         } catch (Exception ignored) {}
+        applyReasoningBudget(request, config);
+    }
+
+    /**
+     * Per-request thinking budget for the native reasoning-budget sampler (consumed by the next
+     * generation). Thinking off → -2 (no budget sampler). Thinking on → the explicit cap from
+     * reasoning_budget_tokens / thinking_budget_tokens (top level or options; Anthropic
+     * thinking.budget_tokens and Gemini thinkingBudget are mapped to it), else -1 = auto: the native
+     * side caps thinking so the answer always keeps part of the remaining context. Without it a
+     * small model (Qwen3.5-2B) could think until n_ctx ran out and answer nothing.
+     */
+    private void applyReasoningBudget(JSONObject request, ConfigurationManager.Configuration config) {
+        int budget = -2;
+        if (resolveEnableThinking(request, config)) {
+            budget = -1;
+            JSONObject options = request.optJSONObject("options");
+            String[] keys = {"reasoning_budget_tokens", "thinking_budget_tokens", "reasoning_budget"};
+            for (String key : keys) {
+                Object v = request.has(key) ? request.opt(key)
+                        : (options != null && options.has(key) ? options.opt(key) : null);
+                if (v instanceof Number && ((Number) v).intValue() >= 0) {
+                    budget = ((Number) v).intValue();
+                    break;
+                }
+            }
+        }
+        try {
+            modelManager.getLlama().setReasoningBudget(budget);
+        } catch (Throwable ignored) {
+            // older native lib without the method: no budget, same as before
+        }
     }
 
     /**
@@ -2980,6 +3011,21 @@ public class OllamaApiServer {
         }
         if (options != null && options.has("mirostat_eta") && !request.has("mirostat_eta")) {
             try { request.put("mirostat_eta", options.get("mirostat_eta")); } catch (Exception ignored) {}
+        }
+        // Ollama puts these in "options" too; previously only the top-level fields were honoured,
+        // so options.presence_penalty etc. were silently ignored.
+        if (options != null) {
+            String[][] aliases = {
+                    {"presence_penalty", "presence_penalty"},
+                    {"frequency_penalty", "frequency_penalty"},
+                    {"typical_p", "typ_p"},
+                    {"typ_p", "typ_p"},
+            };
+            for (String[] a : aliases) {
+                if (options.has(a[0]) && !request.has(a[1])) {
+                    try { request.put(a[1], options.get(a[0])); } catch (Exception ignored) {}
+                }
+            }
         }
 
         if (request.has("temperature")) {
@@ -4639,6 +4685,9 @@ public class OllamaApiServer {
             JSONObject thinking = request.optJSONObject("thinking");
             if (thinking != null) {
                 oai.put("think", "enabled".equalsIgnoreCase(thinking.optString("type", "")));
+                if (thinking.has("budget_tokens")) {
+                    oai.put("reasoning_budget_tokens", thinking.optInt("budget_tokens", -1));
+                }
             } else if (interleavedThinkingBeta) {
                 oai.put("think", true);
             }
@@ -5764,6 +5813,7 @@ public class OllamaApiServer {
                     int budget = thinkingConfig.optInt("thinkingBudget", -1);
                     // budget > 0 → enable thinking; budget == 0 → disable; -1 or absent → model default
                     if (budget != 0) oai.put("think", true);
+                    if (budget > 0) oai.put("reasoning_budget_tokens", budget);
                 }
             }
 

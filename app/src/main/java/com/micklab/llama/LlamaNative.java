@@ -96,6 +96,11 @@ public class LlamaNative {
 
     // Set max output tokens per generation (-1 = use remaining context).
     public native void setNPredict(int n);
+    /**
+     * Thinking budget for the next generation: -2 = thinking off, -1 = auto (cap thinking so the
+     * answer keeps room in the context), >= 0 = explicit token cap. Reset after each generation.
+     */
+    public native void setReasoningBudget(int n);
 
     // Set KV cache quantization types (GGML type IDs; 1=F16, 8=Q8_0, 7=Q5_1, 6=Q5_0, 3=Q4_1, 2=Q4_0, 20=IQ4_NL).
     public native void setKvCacheType(int typeK, int typeV);

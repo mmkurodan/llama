@@ -667,6 +667,12 @@ public class MainActivity extends Activity {
             if (!shouldContinueDirectGeneration(generationSessionId)) {
                 return;
             }
+            try {
+                // In-app chat: auto thinking budget when the profile thinks (see applyReasoningBudget).
+                modelManager.getLlama().setReasoningBudget(
+                        currentConfig != null && currentConfig.enableThinking ? -1 : -2);
+            } catch (Throwable ignored) {
+            }
             String gen = modelManager.generate(chatPrompt);
             // In-app chat is not a structured (GBNF/schema) client, so show the plain context-limit
             // notice inline; the API layer keeps returning it as a server error instead.

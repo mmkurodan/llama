@@ -35,6 +35,19 @@ public class ConfigurationManager {
         });
     }
     
+    // Sampling values {temp, topP, topK, minP, penaltyRepeat, penaltyPresent} that earlier app
+    // versions seeded for a bundled profile. An installed profile whose six values still equal one
+    // of these snapshots (never edited) gets the current bundled values for those fields only.
+    // default Chat (Qwen3.5-2B): old values made think=true runs ruminate until n_ctx ran out
+    // (4/10 empty/wrong answers) and repeat_penalty 1.1 truncated answers whose words appeared in
+    // the thinking ("PONG" -> "P"); Qwen's recommended non-thinking set fixed both (2026-12-07).
+    private static final Map<String, double[][]> SUPERSEDED_BUNDLED_SAMPLING = new HashMap<>();
+    static {
+        SUPERSEDED_BUNDLED_SAMPLING.put("default Chat", new double[][]{
+                {0.7, 0.9, 40, 0.01, 1.1, 0.0},
+        });
+    }
+
     private final Context context;
     private final File configDir;
     
@@ -442,6 +455,10 @@ public class ConfigurationManager {
                     String assetDesc = new JSONObject(assetContent).optString("description", "").trim();
                     if (!assetDesc.isEmpty()) {
                         Configuration saved = loadConfiguration(configName);
+                        if (migrateSupersededSampling(configName, saved, assetContent)) {
+                            saveConfiguration(saved);
+                            Log.i(TAG, "Updated superseded bundled sampling values: " + configName);
+                        }
                         if (saved.description == null || saved.description.trim().isEmpty()
                                 || isSupersededBundledDescription(configName, saved.description, assetDesc)) {
                             saved.description = assetDesc;
@@ -466,6 +483,45 @@ public class ConfigurationManager {
                 Log.e(TAG, "Failed to seed bundled default '" + configName + "'", e);
             }
         }
+    }
+
+    private static double[] samplingSnapshot(Configuration c) {
+        return new double[]{c.temp, c.topP, c.topK, c.minP, c.penaltyRepeat, c.penaltyPresent};
+    }
+
+    /** Applies the asset's sampling values when the saved ones are an unedited superseded bundle. */
+    private static boolean migrateSupersededSampling(String configName, Configuration saved, String assetContent)
+            throws JSONException {
+        double[][] olds = SUPERSEDED_BUNDLED_SAMPLING.get(configName);
+        if (olds == null || saved == null) {
+            return false;
+        }
+        double[] cur = samplingSnapshot(saved);
+        boolean matches = false;
+        for (double[] old : olds) {
+            boolean eq = true;
+            for (int i = 0; i < old.length && eq; i++) {
+                eq = Math.abs(old[i] - cur[i]) < 1e-6;
+            }
+            if (eq) {
+                matches = true;
+                break;
+            }
+        }
+        if (!matches) {
+            return false;
+        }
+        Configuration asset = Configuration.fromJSON(new JSONObject(assetContent));
+        if (java.util.Arrays.equals(samplingSnapshot(asset), cur)) {
+            return false;
+        }
+        saved.temp = asset.temp;
+        saved.topP = asset.topP;
+        saved.topK = asset.topK;
+        saved.minP = asset.minP;
+        saved.penaltyRepeat = asset.penaltyRepeat;
+        saved.penaltyPresent = asset.penaltyPresent;
+        return true;
     }
 
     private static boolean isSupersededBundledDescription(String configName, String saved, String assetDesc) {

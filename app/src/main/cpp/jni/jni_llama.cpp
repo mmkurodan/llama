@@ -51,6 +51,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "sampling.h"
+#include "reasoning-budget.h"
 #include "common.h"
 #include "speculative.h"
 #include "json-schema-to-grammar.h"
@@ -280,6 +281,23 @@ static std::string g_sampler_order = "";
 
 // Generation length limit: -1 means use remaining context (n_ctx - n_past).
 static int g_n_predict = -1;
+
+// Reasoning (thinking) budget for the next generation, set per request from Java:
+//   -2 = off (thinking not requested), -1 = auto, >= 0 = explicit cap in tokens.
+// Auto/explicit both leave room for the answer: without it a small thinking model could spend the
+// whole context inside <think> and return an empty answer (Qwen3.5-2B, 2026-12-07). When the budget
+// runs out, common_reasoning_budget forces REASONING_BUDGET_MESSAGE + the end tag (budget forcing).
+static int g_reasoning_budget = -2;
+static const char * REASONING_BUDGET_MESSAGE = "\n\n(Thinking budget reached. Answering now.)\n";
+
+// Thinking tags of the loaded model's chat template, derived once per model.
+struct ReasoningTags {
+    bool resolved = false;
+    bool valid = false;
+    std::string start;
+    std::vector<std::string> ends;
+};
+static ReasoningTags g_reasoning_tags;
 
 // KV cache quantization types (GGML type IDs). Default 1 = GGML_TYPE_F16.
 static int g_kv_type_k = 1;
@@ -1206,6 +1224,7 @@ static void release_model_locked(const char * log_prefix) {
     // The UTF-8 guard table caches per-token pieces of this model's vocab (keyed by the vocab
     // pointer, which the next model may reuse): drop it so it is rebuilt for the next model.
     g_utf8_guard_table = Utf8GuardTable{};
+    g_reasoning_tags = ReasoningTags{};
     g_harmony_format = false;
     g_current_model_path.clear();
     // アダプタは model に紐づき、model_free で自動解放される。ハンドルを無効化するだけ。
@@ -1966,6 +1985,112 @@ static std::vector<std::string> build_chat_stop_sequences(const common_chat_para
         }
     }
     return stop_sequences;
+}
+
+// ---------------- reasoning budget ----------------
+
+// Thinking start/end tags for the loaded model: ask the chat template (autoparser) once, fall back
+// to <think>/</think> when they are single special tokens of this vocab.
+static const ReasoningTags & reasoning_tags_locked() {
+    if (g_reasoning_tags.resolved || !g_model) {
+        return g_reasoning_tags;
+    }
+    ReasoningTags tags;
+    tags.resolved = true;
+    try {
+        auto tmpls = common_chat_templates_init(g_model, "");
+        common_chat_templates_inputs inputs;
+        common_chat_msg msg;
+        msg.role = "user";
+        msg.content = "hi";
+        inputs.messages = {msg};
+        inputs.enable_thinking = true;
+        inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+        inputs.add_generation_prompt = true;
+        inputs.use_jinja = true;
+        common_chat_params cp = common_chat_templates_apply(tmpls.get(), inputs);
+        if (!cp.thinking_start_tag.empty() && !cp.thinking_end_tags.empty()) {
+            tags.start = cp.thinking_start_tag;
+            tags.ends = cp.thinking_end_tags;
+        }
+    } catch (const std::exception & e) {
+        log_to_file(std::string("reasoning budget: template probe failed: ") + e.what(), GGML_LOG_LEVEL_WARN);
+    }
+    if (tags.start.empty()) {
+        const llama_vocab * vocab = llama_model_get_vocab(g_model);
+        if (common_tokenize(vocab, "<think>", false, true).size() == 1
+                && common_tokenize(vocab, "</think>", false, true).size() == 1) {
+            tags.start = "<think>";
+            tags.ends = {"</think>"};
+        }
+    }
+    tags.valid = !tags.start.empty() && !tags.ends.empty();
+    std::ostringstream ss;
+    ss << "reasoning budget: tags " << (tags.valid ? "start='" + tags.start + "' end='" + tags.ends.front() + "'" : "(none)");
+    log_to_file(ss.str());
+    g_reasoning_tags = tags;
+    return g_reasoning_tags;
+}
+
+// Effective cap for this generation (-1 = no budget sampler). requested: -1 auto, >= 0 explicit.
+static int effective_reasoning_budget(int requested, int max_tokens) {
+    if (requested < -1 || max_tokens <= 0) {
+        return -1;
+    }
+    // Keep a slice of the remaining tokens for the answer itself.
+    const int reserve = std::clamp(max_tokens / 4, std::min(64, max_tokens / 2), 512);
+    const int cap = std::max(0, max_tokens - reserve);
+    return requested < 0 ? cap : std::min(requested, cap);
+}
+
+static bool ends_with_trimmed(const std::string & text, const std::string & suffix) {
+    size_t end = text.size();
+    while (end > 0 && std::isspace(static_cast<unsigned char>(text[end - 1]))) {
+        --end;
+    }
+    return !suffix.empty() && end >= suffix.size() && text.compare(end - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+// Fills the common_sampler reasoning-budget fields. Returns false when no budget applies.
+static bool apply_reasoning_budget_params(common_params_sampling & sp, int budget,
+                                          const std::string & start_tag, const std::vector<std::string> & end_tags) {
+    if (budget < 0 || start_tag.empty() || end_tags.empty() || !g_model) {
+        return false;
+    }
+    const llama_vocab * vocab = llama_model_get_vocab(g_model);
+    sp.reasoning_budget_tokens = budget;
+    sp.reasoning_budget_start = common_tokenize(vocab, start_tag, false, true);
+    sp.reasoning_budget_end.clear();
+    for (const auto & t : end_tags) {
+        if (!t.empty()) {
+            sp.reasoning_budget_end.push_back(common_tokenize(vocab, t, false, true));
+        }
+    }
+    if (sp.reasoning_budget_start.empty() || sp.reasoning_budget_end.empty()) {
+        return false;
+    }
+    llama_tokens forced = common_tokenize(vocab, REASONING_BUDGET_MESSAGE, false, true);
+    forced.insert(forced.end(), sp.reasoning_budget_end.front().begin(), sp.reasoning_budget_end.front().end());
+    sp.reasoning_budget_forced = std::move(forced);
+    sp.reasoning_budget_message = REASONING_BUDGET_MESSAGE;
+    return true;
+}
+
+// Stand-alone budget sampler for the manual chain in generate(). open_in_prompt: the prompt already
+// ends with the start tag (template opened the thinking block), so counting starts immediately.
+static llama_sampler * make_reasoning_budget_sampler(int budget, bool open_in_prompt) {
+    const ReasoningTags & tags = reasoning_tags_locked();
+    common_params_sampling sp;
+    if (!tags.valid || !apply_reasoning_budget_params(sp, budget, tags.start, tags.ends)) {
+        return nullptr;
+    }
+    return common_reasoning_budget_init(
+            llama_model_get_vocab(g_model),
+            {sp.reasoning_budget_start},
+            sp.reasoning_budget_end,
+            sp.reasoning_budget_forced,
+            budget,
+            open_in_prompt ? REASONING_BUDGET_COUNTING : REASONING_BUDGET_IDLE);
 }
 
 // ---------------- download() 用 ----------------
@@ -4267,6 +4392,9 @@ static jstring generate_locked(
     }
 
     g_cancel_generation.store(false);
+    // Per-request value: consume it so a later caller that does not set it gets "off".
+    const int rb_requested = g_reasoning_budget;
+    g_reasoning_budget = -2;
 
     {
         std::ostringstream ss;
@@ -4346,6 +4474,30 @@ static jstring generate_locked(
         log_to_file(ss.str());
     }
 
+    // Reasoning budget (thinking requested): cap the <think> block so the answer always gets room.
+    const int rb_budget = effective_reasoning_budget(rb_requested, max_tokens);
+    bool rb_open_in_prompt = false;
+    if (rb_budget >= 0) {
+        const ReasoningTags & tags = reasoning_tags_locked();
+        rb_open_in_prompt = tags.valid && ends_with_trimmed(prompt, tags.start);
+        std::ostringstream ss;
+        ss << "generate: reasoning budget=" << rb_budget << " (requested=" << rb_requested
+           << ", max_tokens=" << max_tokens << ", open_in_prompt=" << (rb_open_in_prompt ? 1 : 0)
+           << ", tags=" << (tags.valid ? 1 : 0) << ")";
+        log_to_file(ss.str());
+    }
+    auto apply_generate_reasoning_budget = [&](common_params_sampling & sp) {
+        if (rb_budget < 0) {
+            return;
+        }
+        const ReasoningTags & tags = reasoning_tags_locked();
+        if (tags.valid && apply_reasoning_budget_params(sp, rb_budget, tags.start, tags.ends) && rb_open_in_prompt) {
+            // common_sampler_init feeds generation_prompt to the budget sampler as prefill, which
+            // moves it to COUNTING exactly as if the model had emitted the start tag itself.
+            sp.generation_prompt = tags.start;
+        }
+    };
+
     // Structured output: when a grammar is active, use common_sampler — the proven path that
     // correctly applies GBNF / JSON-schema grammars (same as generateOpenAiChatCompletion). A raw
     // llama_sampler_init_grammar in the manual chain aborts in this fork, so it must not be used.
@@ -4362,6 +4514,7 @@ static jstring generate_locked(
             common_params_sampling sp = build_chat_sampling_params_locked(common_chat_params{});
             sp.grammar = g_grammar;
             sp.grammar_lazy = false;
+            apply_generate_reasoning_budget(sp);
             gsmpl.reset(common_sampler_init(g_model, sp));
         } catch (const std::exception & e) {
             const std::string errmsg = std::string("invalid structured-output constraint: ") + e.what();
@@ -4380,6 +4533,14 @@ static jstring generate_locked(
     if (!gsmpl) {
     auto sparams = llama_sampler_chain_default_params();
     smpl = llama_sampler_chain_init(sparams);
+
+    // Reasoning budget first: once exhausted it masks every token but the forced end sequence,
+    // so the samplers below can only pick that token.
+    if (rb_budget >= 0) {
+        if (llama_sampler * rb = make_reasoning_budget_sampler(rb_budget, rb_open_in_prompt)) {
+            llama_sampler_chain_add(smpl, rb);
+        }
+    }
 
     if (g_penalty_last_n > 0 && (g_penalty_repeat != 1.0f || g_penalty_freq != 0.0f || g_penalty_present != 0.0f)) {
         // b10621/v0.3.0 re-added n_vocab as the leading argument.
@@ -4482,6 +4643,7 @@ static jstring generate_locked(
         try {
             // common_sampler_init takes params by non-const ref, so bind to an lvalue.
             common_params_sampling sp = build_chat_sampling_params_locked(common_chat_params{});
+            apply_generate_reasoning_budget(sp);
             gsmpl.reset(common_sampler_init(g_model, sp));
         } catch (...) { gsmpl.reset(); }
     }
@@ -4703,6 +4865,10 @@ static jstring generate_openai_chat_completion_locked(
     }
 
     g_cancel_generation.store(false);
+    // Per-request reasoning budget (see g_reasoning_budget). Thinking on without an explicit cap
+    // means auto; thinking off means no budget sampler at all.
+    const int rb_requested = enable_thinking ? (g_reasoning_budget >= 0 ? g_reasoning_budget : -1) : -2;
+    g_reasoning_budget = -2;
 
     try {
         // b10621/v0.3.0 replaced nlohmann::json with the common_json abstraction in the
@@ -4828,18 +4994,26 @@ static jstring generate_openai_chat_completion_locked(
             return build_error("prompt exceeds context");
         }
 
-        common_params_sampling sampling_params = build_chat_sampling_params_locked(chat_params);
-        common_sampler_ptr sampler(common_sampler_init(g_model, sampling_params));
-        if (!sampler) {
-            return build_error("failed to initialize sampler");
-        }
-
         const llama_pos generation_base_pos = n_past;
         // Budget by KV tokens, not M-RoPE position (see generate()).
         const int kv_prompt_tokens = static_cast<int>(n_prompt_tokens);
         const int max_tokens = generation_token_budget(kv_prompt_tokens);
         if (max_tokens <= 0) {
             return build_error(ctx_no_room_for_generation_message(kv_prompt_tokens));
+        }
+
+        common_params_sampling sampling_params = build_chat_sampling_params_locked(chat_params);
+        const int rb_budget = effective_reasoning_budget(rb_requested, max_tokens);
+        if (apply_reasoning_budget_params(sampling_params, rb_budget,
+                                          chat_params.thinking_start_tag, chat_params.thinking_end_tags)) {
+            std::ostringstream ss;
+            ss << "generateOpenAiChatCompletion: reasoning budget=" << rb_budget
+               << " (max_tokens=" << max_tokens << ")";
+            log_to_file(ss.str());
+        }
+        common_sampler_ptr sampler(common_sampler_init(g_model, sampling_params));
+        if (!sampler) {
+            return build_error("failed to initialize sampler");
         }
 
         std::string output;
@@ -5297,6 +5471,16 @@ Java_com_micklab_llama_LlamaNative_setNPredict(JNIEnv *, jobject, jint n) {
     std::ostringstream ss;
     ss << "setNPredict: n_predict=" << g_n_predict;
     log_to_file(ss.str());
+}
+
+// ---------------- JNI: setReasoningBudget ----------------
+// -2 = thinking off, -1 = auto (leave room for the answer), >= 0 = explicit token cap.
+// Consumed by the next generation (reset to -2 afterwards).
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_micklab_llama_LlamaNative_setReasoningBudget(JNIEnv *, jobject, jint n) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_reasoning_budget = std::max(-2, (int) n);
 }
 
 // ---------------- JNI: setKvCacheType ----------------
