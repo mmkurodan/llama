@@ -167,26 +167,10 @@ file(GLOB GGML_CPU_TILED_SOURCES CONFIGURE_DEPENDS
 )
 list(APPEND GGML_SOURCES ${GGML_CPU_TILED_SOURCES})
 
-# ---------------------------------------------------------
-# ARM feature flags for the repacked-quant GEMM/GEMV kernels (decode hot path).
-#
-# ggml 0.13.0 repacks Q4_0/Q4_K/Q5_K/Q6_K weights into interleaved layouts and routes their
-# matmul through ggml_gemv/gemm_*_q8 in ggml-cpu/arch/arm/repack.cpp. WHICH layout is offered
-# is chosen AT RUNTIME from CPU feature detection (ggml_cpu_has_dotprod / _matmul_int8 via
-# getauxval, in cpu-feats.cpp), but those kernel bodies are gated AT COMPILE TIME by
-# __ARM_FEATURE_DOTPROD / __ARM_FEATURE_MATMUL_INT8. With the NDK default (-march=armv8-a)
-# those macros are undefined, so on a dotprod-capable device (e.g. Snapdragon 8 Elite) the
-# weights are repacked but the GEMM falls back to the scalar *_generic path -> ~0.1 tok/s
-# decode on every backend (GPU not built / NPU stuck both fall back to this CPU path).
-#
-# Compile these kernels for the features the runtime already assumes. They are only ever
-# reached AFTER the matching runtime feature check, so this stays safe on CPUs that lack
-# the features (a non-dotprod device is never offered the repack layout and never enters
-# this code, keeping the plain NEON vec_dot path). ABI is arm64-v8a only (see build.gradle).
-set_source_files_properties(
-    ${GGML_ROOT_DIR}/src/ggml-cpu/arch/arm/repack.cpp
-    PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+dotprod+i8mm"
-)
+# NOTE: the CPU backend compiled into llama_jni is the plain armv8-a (NEON only) baseline, used
+# on devices without dotprod. Faster builds are separate plugins, see "CPU arch variants" below.
+# A per-file -march here is NOT enough: ggml_cpu_has_dotprod()/_matmul_int8() are compile-time
+# answers from ggml-cpu.c, so every ggml-cpu file has to be built with the same flags.
 
 # ---------------------------------------------------------
 # Optional: Hexagon / HTP NPU backend
@@ -332,8 +316,9 @@ endif()
 target_compile_definitions(
     llama_jni
     PRIVATE
-    # This target vendors ggml sources directly, so mirror upstream backend-selection defines.
-    GGML_USE_CPU
+    # GGML_USE_CPU is deliberately NOT defined: it makes ggml-backend-reg.cpp auto-register the
+    # baseline CPU backend. jni_llama.cpp registers the CPU backend itself (best arch variant
+    # plugin for this device, or the built-in baseline), so exactly one CPU device exists.
     GGML_USE_K_QUANTS
     # CPU-affinity code in ggml-cpu.c (cpu_set_t / CPU_SET / sched_setaffinity, reached via the
     # __linux__ path on Android) needs the GNU libc extensions. Upstream's ggml/src/CMakeLists.txt
@@ -444,6 +429,44 @@ target_link_libraries(
 if (NOT MSVC)
     target_compile_options(llama_jni PRIVATE -Wno-cast-qual)
 endif()
+
+# ---------------------------------------------------------
+# CPU arch variants: the whole ggml-cpu backend rebuilt with newer ARM extensions.
+#
+#   libggml-cpu-armv82.so  dotprod + fp16          (Cortex-A55/A75 and later)
+#   libggml-cpu-armv86.so  dotprod + fp16 + i8mm   (Armv8.6 / Armv9 SoCs, e.g. Tensor G3/G4)
+#
+# jni_llama.cpp checks HWCAP first and only dlopens a variant the CPU supports, so older devices
+# never execute these instructions. Like the OpenCL plugin, ggml-base comes from llama_jni.
+# -Bsymbolic is required: llama_jni exports the baseline's identically named ggml-cpu symbols.
+# SVE is left out on purpose (phones use 128-bit vectors = same width as NEON).
+# ---------------------------------------------------------
+set(GGML_CPU_VARIANT_SOURCES ${GGML_CPU_SOURCES} ${GGML_CPU_TILED_SOURCES})
+list(FILTER GGML_CPU_VARIANT_SOURCES EXCLUDE REGEX "/cpu-feats\\.cpp$")
+
+function(add_ggml_cpu_variant tag march)
+    set(_t ggml-cpu-${tag})
+    add_library(${_t} SHARED ${GGML_CPU_VARIANT_SOURCES})
+    target_compile_definitions(${_t} PRIVATE
+        GGML_BACKEND_DL GGML_BACKEND_SHARED GGML_BACKEND_BUILD
+        GGML_USE_CPU_REPACK
+        _GNU_SOURCE
+        GGML_VERSION="${GGML_VERSION}" GGML_COMMIT="${GGML_BUILD_COMMIT}")
+    target_include_directories(${_t} PRIVATE
+        ${CMAKE_CURRENT_BINARY_DIR}
+        ${GGML_ROOT_DIR}/include
+        ${GGML_ROOT_DIR}/src
+        ${GGML_ROOT_DIR}/src/ggml-cpu)
+    target_compile_options(${_t} PRIVATE -march=${march} -Wno-cast-qual)
+    target_link_options(${_t} PRIVATE
+        -Wl,-Bsymbolic
+        -Wl,-z,max-page-size=16384
+        -Wl,-z,common-page-size=16384)
+    target_link_libraries(${_t} PRIVATE llama_jni Threads::Threads log m dl)
+endfunction()
+
+add_ggml_cpu_variant(armv82 armv8.2-a+dotprod+fp16)
+add_ggml_cpu_variant(armv86 armv8.6-a+dotprod+fp16+i8mm)
 
 # ---------------------------------------------------------
 # Optional: OpenCL (Adreno GPU) backend as a DL plugin: libggml-opencl.so

@@ -68,7 +68,7 @@ if [ "$DO_FETCH" -eq 1 ]; then
     # native-libs artifact (workflow_dispatch native_only=true): stripped .so files as-is
     SO_LIST="$(find "$TMP" -path '*arm64-v8a*' -name '*.so' ! -name 'libOpenCL.so')"
     [ -n "$SO_LIST" ] || { echo "artifact に APK も arm64-v8a .so もありません"; exit 2; }
-    rm -f "$JNILIBS"/libllama_jni.so "$JNILIBS"/libggml-opencl.so
+    rm -f "$JNILIBS"/libllama_jni.so "$JNILIBS"/libggml-*.so
     printf '%s\n' "$SO_LIST" | while read -r so; do cp -f "$so" "$JNILIBS"/; done
   fi
   echo "== 配置した .so =="; ls -la "$JNILIBS"

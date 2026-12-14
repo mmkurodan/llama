@@ -44,6 +44,7 @@
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"   // ★ これが必要
 #include "ggml-cpu.h"
+#include "ggml-feats.h"           // runtime HWCAP detection for the CPU arch variants
 #if defined(GGML_USE_HEXAGON)
 #include "ggml-hexagon.h"
 #endif
@@ -1059,6 +1060,10 @@ static llama_model_params build_model_params_locked(bool has_explicit_mmproj) {
     // tensors are mapped into memory; without it nextn.* stay null and the MTP context
     // build crashes with GGML_ASSERT "MTP block missing nextn.eh_proj".
     mparams.load_mtp = g_mtp_enabled;
+    // Weight repacking copies the weights from the file-backed mmap into anonymous memory
+    // (+~460 MB measured on a 1B Q4_K_M). Vendor memory governors kill on anonymous RSS, so
+    // keep it off. The arch variants (register_cpu_backend_locked) do not depend on it.
+    mparams.use_extra_bufts = false;
 
     // ---- Backend device list ----
     // backendType: 0=CPU  1=GPU  2=NPU/HTP  3=GPU+NPU
@@ -1539,6 +1544,68 @@ static void trim_native_allocator(const char * reason) {
 // authoritative cause of any real process death is captured by ApplicationExitInfo plus the
 // fatal-signal handler. An always-on sampling thread per generation was pure overhead.
 
+// Register the CPU backend exactly once per process: the fastest arch-variant plugin this CPU
+// supports (libggml-cpu-armv86.so / -armv82.so), else the armv8-a baseline built into this
+// library. HWCAP is checked BEFORE dlopen so unsupported code is never even loaded.
+// GGML_USE_CPU is undefined for this target, so nothing else registers a CPU backend.
+static void register_cpu_backend_locked(const char * log_prefix) {
+    static bool registered = false;
+    if (registered) return;
+
+    ggml_backend_reg_t reg = nullptr;
+    std::string variant = "baseline(armv8-a)";
+#if defined(__aarch64__)
+    const ggml_feats_arch64_runtime_t feats = ggml_feats_get_arch64_runtime();
+    const bool v82 = feats.has_dotprod && feats.has_fp16;
+    std::vector<std::string> candidates;
+    if (v82 && feats.has_i8mm) candidates.push_back("libggml-cpu-armv86.so");
+    if (v82)                   candidates.push_back("libggml-cpu-armv82.so");
+
+    for (const std::string & name : candidates) {
+        void * h = nullptr;
+        if (!g_native_lib_dir.empty()) {
+            h = dlopen((g_native_lib_dir + "/" + name).c_str(), RTLD_NOW | RTLD_LOCAL);
+        }
+        if (!h) {
+            h = dlopen(name.c_str(), RTLD_NOW | RTLD_LOCAL);
+        }
+        if (!h) {
+            const char * e = dlerror();
+            log_to_file(std::string(log_prefix) + ": CPU variant load failed: " +
+                        (e ? e : name.c_str()), GGML_LOG_LEVEL_WARN);
+            continue;
+        }
+        using reg_fn = ggml_backend_reg_t (*)(void);
+        reg_fn init_fn = reinterpret_cast<reg_fn>(dlsym(h, "ggml_backend_init"));
+        reg = init_fn ? init_fn() : nullptr;
+        if (reg) {
+            variant = name;
+            break;
+        }
+        log_to_file(std::string(log_prefix) + ": CPU variant has no usable backend: " + name,
+                    GGML_LOG_LEVEL_WARN);
+        dlclose(h);
+    }
+#endif
+    if (!reg) {
+        reg = ggml_backend_cpu_reg();
+    }
+    ggml_backend_register(reg);
+    registered = true;
+
+    std::ostringstream ss;
+    ss << log_prefix << ": CPU backend variant=" << variant;
+    auto features_fn = reinterpret_cast<ggml_backend_get_features_t>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_features"));
+    if (features_fn) {
+        ss << " features=";
+        for (const ggml_backend_feature * f = features_fn(reg); f && f->name; ++f) {
+            ss << f->name << "=" << f->value << " ";
+        }
+    }
+    log_to_file(ss.str());
+}
+
 static void ensure_backend_initialized_locked(const char * log_prefix) {
     // Re-initialize if config changed since last init (e.g. NPU toggled)
     if (g_backend_initialized && g_backend_initialized_version == g_backend_config_version) {
@@ -1594,6 +1661,9 @@ static void ensure_backend_initialized_locked(const char * log_prefix) {
         }
     }
 #endif
+
+    // Must precede llama_backend_init(), which otherwise scans for backends when none exist.
+    register_cpu_backend_locked(log_prefix);
 
     llama_backend_init();
     g_backend_initialized = true;
@@ -3806,6 +3876,7 @@ Java_com_micklab_llama_LlamaNative_loadEmbeddingModel(
     mparams.n_gpu_layers = 0;
     mparams.devices      = embd_devices;
     mparams.load_mode    = LLAMA_LOAD_MODE_MMAP;  // file-backed weights (anon-RSS friendly)
+    mparams.use_extra_bufts = false;              // no weight repacking, same reason
     mparams.load_mtp     = false;
 
     llama_model * model = llama_model_load_from_file(path.c_str(), mparams);

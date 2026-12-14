@@ -229,6 +229,9 @@ jobs:
             ! -name 'libOpenCL.so' -exec cp -v {} "$OUT"/ \;
           ls -la "$OUT"
           [ -f "$OUT/libllama_jni.so" ] || { echo "::error::libllama_jni.so not produced"; exit 1; }
+          for v in armv82 armv86; do
+            [ -f "$OUT/libggml-cpu-$v.so" ] || { echo "::error::libggml-cpu-$v.so not produced"; exit 1; }
+          done
           READELF="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           FAIL=0
           for so in "$OUT"/*.so; do
