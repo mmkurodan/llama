@@ -1205,15 +1205,85 @@ static void release_speculative_locked(const char * log_prefix) {
     }
 }
 
+// Persistent CPU threadpool attached to g_ctx.
+//
+// Without one, ggml_graph_compute() builds a *disposable* threadpool for every CPU graph split:
+// it creates n_threads-1 pthreads, runs the split and joins them. With partial GPU offload
+// (e.g. GPT-OSS 20B at 20/24 layers) a single decoded token has many GPU<->CPU splits, so that
+// is dozens of thread create/join cycles per token. Measured on NX809J: the same prompt decoded
+// at ~14 tok/s from the in-app direct run but only ~10 tok/s from the API handler thread, with
+// the API run's short-lived worker threads visibly churning. Creating the workers once per
+// context (as llama-server / llama-cli do) removes that per-token cost on every calling thread.
+//
+// The CPU backend is loaded dynamically (GGML_BACKEND_DL), so ggml_threadpool_new/free are
+// looked up through the backend registry instead of being linked directly.
+static ggml_threadpool * g_cpu_threadpool = nullptr;
+static void (*g_cpu_threadpool_free_fn)(ggml_threadpool *) = nullptr;
+
+static void attach_cpu_threadpool_locked(int n_threads, const char * log_prefix) {
+    if (!g_ctx || g_cpu_threadpool != nullptr) {
+        return;
+    }
+    if (n_threads <= 1) {
+        // Single-threaded compute never spawns workers; nothing to keep alive.
+        return;
+    }
+    const std::string prefix = log_prefix != nullptr ? log_prefix : "threadpool";
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_reg_t cpu_reg = cpu_dev != nullptr ? ggml_backend_dev_backend_reg(cpu_dev) : nullptr;
+    if (cpu_reg == nullptr) {
+        log_to_file(prefix + ": CPU backend not found; using per-graph threads");
+        return;
+    }
+    using threadpool_new_fn_t  = ggml_threadpool * (*)(ggml_threadpool_params *);
+    using threadpool_free_fn_t = void (*)(ggml_threadpool *);
+    auto threadpool_new_fn  = reinterpret_cast<threadpool_new_fn_t>(
+            ggml_backend_reg_get_proc_address(cpu_reg, "ggml_threadpool_new"));
+    auto threadpool_free_fn = reinterpret_cast<threadpool_free_fn_t>(
+            ggml_backend_reg_get_proc_address(cpu_reg, "ggml_threadpool_free"));
+    if (threadpool_new_fn == nullptr || threadpool_free_fn == nullptr) {
+        log_to_file(prefix + ": ggml_threadpool_new/free unavailable; using per-graph threads");
+        return;
+    }
+    // Defaults: hybrid polling (short spin, then sleep on a condition variable), so idle
+    // workers do not keep a core busy between requests.
+    ggml_threadpool_params tpp = ggml_threadpool_params_default(n_threads);
+    ggml_threadpool * tp = threadpool_new_fn(&tpp);
+    if (tp == nullptr) {
+        log_to_file(prefix + ": threadpool creation failed; using per-graph threads", GGML_LOG_LEVEL_WARN);
+        return;
+    }
+    llama_attach_threadpool(g_ctx, tp, tp);
+    g_cpu_threadpool = tp;
+    g_cpu_threadpool_free_fn = threadpool_free_fn;
+    log_to_file(prefix + ": persistent CPU threadpool attached n_threads=" + std::to_string(n_threads));
+}
+
+// Call only after g_ctx has been freed or detached (the context must no longer use the pool).
+static void free_cpu_threadpool_locked() {
+    if (g_cpu_threadpool == nullptr) {
+        return;
+    }
+    if (g_cpu_threadpool_free_fn != nullptr) {
+        g_cpu_threadpool_free_fn(g_cpu_threadpool);
+    }
+    g_cpu_threadpool = nullptr;
+}
+
 static void release_context_locked(const char * log_prefix) {
     // The speculative context borrows g_ctx as its target; tear it down first.
     release_speculative_locked(log_prefix);
     if (!g_ctx) {
+        free_cpu_threadpool_locked();
         return;
     }
     llama_synchronize(g_ctx);
+    if (g_cpu_threadpool != nullptr) {
+        llama_detach_threadpool(g_ctx);
+    }
     llama_free(g_ctx);
     g_ctx = nullptr;
+    free_cpu_threadpool_locked();
     g_kv_cached_tokens.clear();   // context (and its KV) gone -> prefix cache invalid
     if (log_prefix != nullptr) {
         log_to_file(std::string(log_prefix) + ": context freed");
@@ -3068,6 +3138,7 @@ Java_com_micklab_llama_LlamaNative_init(
             } else {
                 ss << "init: context created successfully in " << ms << " ms";
                 log_to_file(ss.str());
+                attach_cpu_threadpool_locked(cparams.n_threads, "init");
             }
         }
         reapply_lora_locked("init"); // モデル再ロード後もアダプタを維持する
@@ -3291,6 +3362,7 @@ Java_com_micklab_llama_LlamaNative_initWithMmproj(
             } else {
                 ss << "initWithMmproj: context created successfully in " << ms << " ms";
                 log_to_file(ss.str());
+                attach_cpu_threadpool_locked(cparams.n_threads, "initWithMmproj");
             }
         }
         reapply_lora_locked("initWithMmproj"); // モデル再ロード後もアダプタを維持する
