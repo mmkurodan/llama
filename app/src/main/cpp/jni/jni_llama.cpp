@@ -4117,6 +4117,173 @@ static std::string ctx_no_room_for_generation_message(int kv_prompt_tokens) {
          + " (prompt leaves no room in context for generation; increase Context Size)";
 }
 
+// ---------------------------------------------------------------------------------------------
+// ADPF performance hints (Android 13+, API 33).
+//
+// The decode loop alternates GPU and CPU work in short bursts, which the device's frequency
+// governors read as a light load: measured on NX809J, GPT-OSS 20B (GPU 20/24 layers) decoded at
+// ~14.5 tok/s from the in-app direct run (UI redraws every token) but only ~10.5 tok/s when the
+// same request came over the API with no UI activity, and ~13 tok/s for that API request once
+// the screen was being scrolled. A performance hint session tells the system how long each token
+// takes against a target, so the governor can raise clocks without depending on UI activity.
+//
+// minSdk is 24, so the NDK entry points are resolved from libandroid.so at runtime; on older
+// releases (or if the session is refused) everything here is a no-op. API 35 adds
+// reportActualWorkDuration2, which also reports GPU time; it is used when present.
+struct APerformanceHintManager;
+struct APerformanceHintSession;
+struct AWorkDuration;
+
+namespace perf_hint {
+
+using get_manager_fn    = APerformanceHintManager * (*)();
+using create_session_fn = APerformanceHintSession * (*)(APerformanceHintManager *, const int32_t *, size_t, int64_t);
+using report_fn         = int (*)(APerformanceHintSession *, int64_t);
+using close_session_fn  = void (*)(APerformanceHintSession *);
+using wd_create_fn      = AWorkDuration * (*)();
+using wd_release_fn     = void (*)(AWorkDuration *);
+using wd_set_fn         = void (*)(AWorkDuration *, int64_t);
+using report2_fn        = int (*)(APerformanceHintSession *, AWorkDuration *);
+
+// Target time per decode step. Deliberately below what partial GPU offload reaches today so the
+// governor keeps clocks up while a generation is running; sessions with no reports decay on
+// their own once generation stops.
+static constexpr int64_t TARGET_STEP_NS = 30LL * 1000 * 1000;
+
+struct Api {
+    bool resolved = false;
+    bool available = false;
+    get_manager_fn    get_manager    = nullptr;
+    create_session_fn create_session = nullptr;
+    report_fn         report         = nullptr;
+    close_session_fn  close_session  = nullptr;
+    wd_create_fn      wd_create      = nullptr;
+    wd_release_fn     wd_release     = nullptr;
+    wd_set_fn         wd_set_start   = nullptr;
+    wd_set_fn         wd_set_total   = nullptr;
+    wd_set_fn         wd_set_cpu     = nullptr;
+    wd_set_fn         wd_set_gpu     = nullptr;
+    report2_fn        report2        = nullptr;
+};
+
+static std::mutex g_mu;
+static Api g_api;
+static APerformanceHintSession * g_session = nullptr;
+static AWorkDuration * g_work_duration = nullptr;
+static pid_t g_session_tid = 0;
+static bool g_create_failed_logged = false;
+
+static int64_t now_ns() {
+    struct timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t) ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static void resolve_locked() {
+    if (g_api.resolved) {
+        return;
+    }
+    g_api.resolved = true;
+    void * lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+    if (lib == nullptr) {
+        log_to_file("perf-hint: libandroid.so not available");
+        return;
+    }
+    g_api.get_manager    = reinterpret_cast<get_manager_fn>(dlsym(lib, "APerformanceHint_getManager"));
+    g_api.create_session = reinterpret_cast<create_session_fn>(dlsym(lib, "APerformanceHint_createSession"));
+    g_api.report         = reinterpret_cast<report_fn>(dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
+    g_api.close_session  = reinterpret_cast<close_session_fn>(dlsym(lib, "APerformanceHint_closeSession"));
+    g_api.wd_create      = reinterpret_cast<wd_create_fn>(dlsym(lib, "AWorkDuration_create"));
+    g_api.wd_release     = reinterpret_cast<wd_release_fn>(dlsym(lib, "AWorkDuration_release"));
+    g_api.wd_set_start   = reinterpret_cast<wd_set_fn>(dlsym(lib, "AWorkDuration_setWorkPeriodStartTimestampNanos"));
+    g_api.wd_set_total   = reinterpret_cast<wd_set_fn>(dlsym(lib, "AWorkDuration_setActualTotalDurationNanos"));
+    g_api.wd_set_cpu     = reinterpret_cast<wd_set_fn>(dlsym(lib, "AWorkDuration_setActualCpuDurationNanos"));
+    g_api.wd_set_gpu     = reinterpret_cast<wd_set_fn>(dlsym(lib, "AWorkDuration_setActualGpuDurationNanos"));
+    g_api.report2        = reinterpret_cast<report2_fn>(dlsym(lib, "APerformanceHint_reportActualWorkDuration2"));
+    g_api.available = g_api.get_manager && g_api.create_session && g_api.report && g_api.close_session;
+    // libandroid.so stays loaded for the life of the process; the handle is intentionally kept.
+    std::ostringstream ss;
+    ss << "perf-hint: ADPF " << (g_api.available ? "available" : "unavailable (API < 33)")
+       << " gpu_reporting=" << ((g_api.report2 && g_api.wd_create && g_api.wd_set_gpu) ? "yes" : "no");
+    log_to_file(ss.str());
+}
+
+// Ensure a session exists for the calling (generating) thread. A new generating thread (the API
+// handler pool vs the in-app run) replaces the previous session. Caller holds g_mu.
+static void ensure_session_locked() {
+    resolve_locked();
+    if (!g_api.available) {
+        return;
+    }
+    const pid_t tid = gettid();
+    if (g_session != nullptr && g_session_tid == tid) {
+        return;
+    }
+    if (g_session != nullptr) {
+        g_api.close_session(g_session);
+        g_session = nullptr;
+    }
+    APerformanceHintManager * manager = g_api.get_manager();
+    if (manager == nullptr) {
+        return;
+    }
+    const int32_t tids[1] = { (int32_t) tid };
+    g_session = g_api.create_session(manager, tids, 1, TARGET_STEP_NS);
+    if (g_session == nullptr) {
+        if (!g_create_failed_logged) {
+            log_to_file("perf-hint: session creation refused", GGML_LOG_LEVEL_WARN);
+            g_create_failed_logged = true;
+        }
+        return;
+    }
+    g_session_tid = tid;
+    if (g_work_duration == nullptr && g_api.report2 && g_api.wd_create) {
+        g_work_duration = g_api.wd_create();
+    }
+    log_to_file("perf-hint: session created tid=" + std::to_string(tid)
+                + " target_ms=" + std::to_string(TARGET_STEP_NS / 1000000));
+}
+
+// Report one unit of work (a decode step or a prompt batch) that ran from start_ns to end_ns.
+static void report(int64_t start_ns, int64_t end_ns) {
+    const int64_t total = end_ns - start_ns;
+    if (total <= 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_mu);
+    ensure_session_locked();
+    if (g_session == nullptr || g_session_tid != gettid()) {
+        return;
+    }
+    if (g_work_duration != nullptr && g_api.wd_set_start && g_api.wd_set_total
+            && g_api.wd_set_cpu && g_api.wd_set_gpu) {
+        // The step interleaves CPU and GPU work that we cannot split cheaply; report the full
+        // step for both so the hint covers the GPU as well as the CPU.
+        g_api.wd_set_start(g_work_duration, start_ns);
+        g_api.wd_set_total(g_work_duration, total);
+        g_api.wd_set_cpu(g_work_duration, total);
+        g_api.wd_set_gpu(g_work_duration, total);
+        if (g_api.report2(g_session, g_work_duration) == 0) {
+            return;
+        }
+    }
+    g_api.report(g_session, total);
+}
+
+// Times consecutive decode steps: call step() once per loop iteration.
+struct StepTimer {
+    int64_t last_ns = 0;
+    void step() {
+        const int64_t now = now_ns();
+        if (last_ns != 0) {
+            report(last_ns, now);
+        }
+        last_ns = now;
+    }
+};
+
+}  // namespace perf_hint
+
 static bool prefill_text_prompt_locked(
         const llama_vocab * vocab,
         const std::string & prompt,
@@ -4179,11 +4346,14 @@ static bool prefill_text_prompt_locked(
             prompt_batch.set_token(j, tokens[i + j], i + j, i + j == n_tokens - 1);
         }
 
+        const int64_t batch_t0_ns = perf_hint::now_ns();
         const int rc = llama_decode(g_ctx, prompt_batch.batch);
         if (rc != 0) {
             error_message = "decode failed (prompt)";
             return false;
         }
+        llama_synchronize(g_ctx);
+        perf_hint::report(batch_t0_ns, perf_hint::now_ns());
         // MTP: feed every prompt ubatch to the speculator so its head accumulates the
         // target hidden states it drafts from (no-op when MTP is disabled).
         if (g_spec) { common_speculative_process(g_spec, llama_batch_to_common_batch(prompt_batch.batch)); }
@@ -4742,8 +4912,10 @@ static jstring generate_locked(
     bool logged_first_sampling_step = false;
     bool logged_first_decode_step = false;
     const int64_t gen_wall_t0_us = ggml_time_us();  // wall-clock start of generation
+    perf_hint::StepTimer perf_hint_timer;
 
     for (int i = 0; i < max_tokens; ++i) {
+        perf_hint_timer.step();
         if (g_cancel_generation.load()) {
             break;
         }
@@ -5095,8 +5267,10 @@ static jstring generate_openai_chat_completion_locked(
         out_tokens.reserve(std::max(max_tokens, 1));
         std::string prev_text;
         Utf8Guard utf8_guard(vocab);
+        perf_hint::StepTimer perf_hint_timer;
 
         for (int i = 0; i < max_tokens; ++i) {
+            perf_hint_timer.step();
             if (g_cancel_generation.load()) {
                 break;
             }
