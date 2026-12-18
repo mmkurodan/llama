@@ -2903,6 +2903,15 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
 
     res->t_inp_embd = cur;
 
+    // The first-layer input is a strided view (n_embd out of every n_embd_inp floats per row).
+    // With the first layer on the OpenCL backend, image embeddings of deepstack models (Qwen3-VL)
+    // came out garbled when layer 0 consumed that view directly, while text and CPU runs were fine.
+    // Feed layer 0 a contiguous copy; t_inp_embd keeps the view so the deepstack slices still
+    // address the full-width rows.
+    if (n_embd_inp != n_embd) {
+        cur = ggml_cont(ctx0, cur);
+    }
+
     // NOTE: For deepstack models, only apply scale to token inputs (ie text-only input).
     //  Raw embeddings are assumed to be multimodal inputs that should not be scaled.
     const bool scale_tok_only = hparams.f_embedding_scale != 0.0f && hparams.n_deepstack_layers > 0;
